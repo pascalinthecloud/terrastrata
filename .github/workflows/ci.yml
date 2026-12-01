@@ -13,7 +13,7 @@ env:
 
 # All actions are pinned to full commit SHAs (the tag comment is informative
 # only): tags are mutable and this repo's supply-chain posture (SECURITY.md)
-# assumes immutable references. Dependabot bumps the SHAs.
+# assumes immutable references. Renovate bumps the SHAs.
 jobs:
   test:
     name: Test
@@ -113,8 +113,8 @@ jobs:
   deps:
     name: Dependency review
     # Compares the PR's dependency manifests against the base branch and fails
-    # on a newly introduced advisory. This is the gate Dependabot cannot be:
-    # Dependabot reacts after a fixed version exists, while this refuses the
+    # on a newly introduced advisory. This is the gate an update bot cannot be:
+    # the bot reacts after a fixed version exists, while this refuses the
     # dependency at the point someone adds it.
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
