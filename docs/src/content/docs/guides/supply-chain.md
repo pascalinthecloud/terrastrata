@@ -62,9 +62,10 @@ Four checks run on every pull request, each answering a different question:
 
 `govulncheck` is call-graph aware and therefore quiet enough to gate on;
 `osv-scanner` deliberately is not, because a vulnerable module sitting unused in
-the graph is still the first thing an auditor asks about. Dependabot opens the
-update PRs weekly for Go modules, GitHub Actions, and the base image, and every
-action is pinned to a full commit SHA rather than a mutable tag.
+the graph is still the first thing an auditor asks about. Renovate opens the
+update PRs weekly for Go modules, GitHub Actions, the base image and the docs
+site (security fixes right away), and every action is pinned to a full commit
+SHA rather than a mutable tag.
 
 ## What the cache itself verifies
 

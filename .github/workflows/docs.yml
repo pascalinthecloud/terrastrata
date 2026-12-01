@@ -5,7 +5,7 @@ name: Docs
 # review rather than after a merge to main.
 #
 # Actions are pinned to full commit SHAs (the tag comment is informative only);
-# dependabot bumps the SHAs.
+# Renovate bumps the SHAs.
 on:
   push:
     branches: [main]

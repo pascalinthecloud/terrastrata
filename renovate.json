@@ -1,0 +1,36 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Shared preset plus the rules that were in .github/dependabot.yml: commit types per area and grouped minor/patch PRs.",
+  "extends": ["local>pascalinthecloud/renovate-config"],
+  "postUpdateOptions": ["gomodTidy"],
+  "packageRules": [
+    {
+      "description": "Go modules and the base image: build(deps)",
+      "matchManagers": ["gomod", "dockerfile"],
+      "semanticCommitType": "build"
+    },
+    {
+      "description": "Go modules: minor and patch in one PR",
+      "matchManagers": ["gomod"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "go modules (minor and patch)"
+    },
+    {
+      "description": "Pinned GitHub Actions: ci(deps) (the preset groups them into one PR)",
+      "matchManagers": ["github-actions"],
+      "semanticCommitType": "ci"
+    },
+    {
+      "description": "Documentation site in docs/: docs(deps), minor and patch in one PR",
+      "matchManagers": ["npm"],
+      "matchFileNames": ["docs/**"],
+      "semanticCommitType": "docs"
+    },
+    {
+      "matchManagers": ["npm"],
+      "matchFileNames": ["docs/**"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "docs (minor and patch)"
+    }
+  ]
+}

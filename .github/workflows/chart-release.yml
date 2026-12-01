@@ -8,7 +8,7 @@ name: Chart release
 # current default branch (e.g. after a chart-only change).
 #
 # Actions are pinned to full commit SHAs (the tag comment is informative only);
-# dependabot bumps the SHAs.
+# Renovate bumps the SHAs.
 on:
   push:
     tags: ["v*.*.*"]
