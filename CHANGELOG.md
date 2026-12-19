@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Helm chart: `priorityClassName`.** Sets an existing PriorityClass on the pods,
+  so the mirror can keep its place, or give way, when a cluster runs short of
+  capacity. Empty by default, which renders the same manifests as before.
+
 ## [0.5.4] - 2026-11-24
 
 ### Security
