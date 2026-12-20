@@ -177,6 +177,9 @@ podAnnotations:
   prometheus.io/port: "8080"
   prometheus.io/path: "/metrics"
 
+# Name of an existing PriorityClass for the pods. Empty uses the cluster default.
+priorityClassName: ""
+
 nodeSelector: {}
 tolerations: []
 

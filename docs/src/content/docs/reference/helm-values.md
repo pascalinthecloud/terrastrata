@@ -17,6 +17,7 @@ defaults.
 | `imagePullSecrets` | `[]` | |
 | `replicaCount` | `1` | More than 1 requires S3-backed mode or an RWX volume — see [high availability](/terrastrata/guides/high-availability/) |
 | `resources` | 50m/64Mi requests, 500m/256Mi limits | The process is I/O bound, not CPU bound |
+| `priorityClassName` | `""` | Existing PriorityClass for the pods; empty uses the cluster default |
 | `nodeSelector`, `tolerations`, `affinity`, `topologySpreadConstraints` | unset | With `replicaCount > 1` the chart injects a soft pod anti-affinity, which setting `affinity` overrides |
 
 ## Application config
