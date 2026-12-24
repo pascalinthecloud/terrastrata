@@ -118,17 +118,18 @@ Backed by terrastrata's Prometheus metrics:
 | Cache hit ratio (overall + per resource) | `terrastrata_cache_lookups_total{result}` |
 | HTTP request rate / status codes | `terrastrata_http_requests_total{route,code}` |
 | Request latency p50/p95/p99 | `terrastrata_http_request_duration_seconds_bucket` |
-| Upstream fetches/s | misses from `terrastrata_cache_lookups_total` |
+| Upstream requests/s, by outcome, and latency | `terrastrata_upstream_requests_total{upstream,operation,outcome}`, `terrastrata_upstream_request_duration_seconds_bucket` |
+| Bytes served vs. fetched | `terrastrata_http_response_bytes_total`, `terrastrata_upstream_received_bytes_total` |
 | Versions-index outcomes | `terrastrata_versions_index_total{outcome}` |
-| Cache size + eviction rate | `terrastrata_cache_size_bytes`, `terrastrata_cache_evicted_bytes_total` |
+| Cache size, budget + eviction rate | `terrastrata_cache_size_bytes`, `terrastrata_cache_max_bytes`, `terrastrata_cache_evicted_bytes_total` |
+| Cache errors + latency by layer, pending uploads | `terrastrata_cache_operations_total{layer,operation,result}`, `terrastrata_cache_operation_duration_seconds_bucket`, `terrastrata_cache_pending_uploads` |
 | Process memory / goroutines | `process_*`, `go_*` |
-| Durable integrity failures | `terrastrata_cache_integrity_failures_total` |
+| Durable objects rejected / served unverified | `terrastrata_cache_integrity_failures_total`, `terrastrata_cache_unverified_archives_total` |
 
 ## Tuning notes
 
 - **Eviction / cache-size panels:** `CACHE_MAX_BYTES` (default `2GB`, set on the
-  `terrastrata` service) enables the evictor, which is what publishes
-  `terrastrata_cache_size_bytes` and the eviction counters. Lower it (e.g.
+  `terrastrata` service) enables eviction. Lower it (e.g.
   `200MB`) and pull a large provider to watch eviction happen.
 - **Integrity panels:** they only have anything to show in S3 mode
   (`docker-compose.s3.yml`), since verification runs on objects coming back from

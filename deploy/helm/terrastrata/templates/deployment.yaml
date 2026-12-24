@@ -1,4 +1,4 @@
-{{- if and (gt (int .Values.replicaCount) 1) .Values.persistence.enabled (eq .Values.persistence.accessMode "ReadWriteOnce") }}
+{{- if and (gt (int .Values.replicaCount) 1) .Values.persistence.enabled (hasPrefix "ReadWriteOnce" .Values.persistence.accessMode) }}
 {{- fail "terrastrata: replicaCount > 1 needs persistence.enabled=false (S3-backed HA) or a ReadWriteMany persistence.accessMode — a ReadWriteOnce PVC cannot be shared across replicas. See the HA recipe in values.yaml." }}
 {{- end }}
 apiVersion: apps/v1
@@ -10,11 +10,7 @@ metadata:
 spec:
   replicas: {{ .Values.replicaCount }}
   strategy:
-    {{- if .Values.persistence.enabled }}
-    type: Recreate # required for a ReadWriteOnce PVC
-    {{- else }}
-    type: RollingUpdate
-    {{- end }}
+    type: {{ include "terrastrata.strategy" . }}
   selector:
     matchLabels:
       {{- include "terrastrata.selectorLabels" . | nindent 6 }}
@@ -32,6 +28,11 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       serviceAccountName: {{ include "terrastrata.serviceAccountName" . }}
+      # terrastrata never talks to the Kubernetes API. IRSA is unaffected: it
+      # mounts a projected token of its own.
+      automountServiceAccountToken: false
+      # Room for the delay, the drain, and some slack before the kubelet kills it.
+      terminationGracePeriodSeconds: {{ add (include "terrastrata.shutdownDelay" .) .Values.shutdown.timeoutSeconds 5 }}
       {{- with .Values.priorityClassName }}
       priorityClassName: {{ . }}
       {{- end }}
@@ -43,7 +44,7 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           ports:
             - name: http
-              containerPort: 8080
+              containerPort: {{ include "terrastrata.port" . }}
           env:
             - name: LISTEN_ADDR
               value: {{ .Values.config.listenAddr | quote }}
@@ -59,6 +60,10 @@ spec:
               value: {{ .Values.config.logLevel | quote }}
             - name: INDEX_TTL
               value: {{ .Values.config.indexTTL | quote }}
+            - name: SHUTDOWN_DELAY
+              value: "{{ include "terrastrata.shutdownDelay" . }}s"
+            - name: SHUTDOWN_TIMEOUT
+              value: "{{ .Values.shutdown.timeoutSeconds }}s"
             {{- if .Values.config.cacheMaxBytes }}
             - name: CACHE_MAX_BYTES
               value: {{ .Values.config.cacheMaxBytes | quote }}
@@ -131,7 +136,11 @@ spec:
           persistentVolumeClaim:
             claimName: {{ include "terrastrata.fullname" . }}-cache
           {{- else }}
-          emptyDir: {}
+          emptyDir:
+            {{- with .Values.persistence.emptyDirSizeLimit }}
+            sizeLimit: {{ . }}
+            {{- else }} {}
+            {{- end }}
           {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:

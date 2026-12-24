@@ -22,9 +22,8 @@ services:
     environment:
       LOG_LEVEL: debug
       INDEX_TTL: 10m
-      # Bound the local cache so the evictor runs and publishes
-      # terrastrata_cache_size_bytes / eviction metrics. Lower it (e.g. 200MB) to
-      # force eviction during a test; raise it to cache more.
+      # Bound the local cache. Lower it (e.g. 200MB) to force eviction during a
+      # test; raise it to cache more.
       CACHE_MAX_BYTES: "2GB"
     volumes:
       - cache:/cache

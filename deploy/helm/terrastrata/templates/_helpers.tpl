@@ -73,3 +73,34 @@ terrastrata derive the served hostname from the URL's host.
 {{- end -}}
 {{- join "," $parts -}}
 {{- end -}}
+
+{{/*
+Update strategy. A volume only one pod can mount rules out running the old and the
+new pod side by side; everything else rolls without a gap.
+*/}}
+{{- define "terrastrata.strategy" -}}
+{{- if and .Values.persistence.enabled (hasPrefix "ReadWriteOnce" .Values.persistence.accessMode) -}}
+Recreate
+{{- else -}}
+RollingUpdate
+{{- end -}}
+{{- end -}}
+
+{{/*
+Seconds to keep serving after SIGTERM. Only useful when another pod is there to
+take over; with Recreate it would just lengthen the gap.
+*/}}
+{{- define "terrastrata.shutdownDelay" -}}
+{{- if ne (toString .Values.shutdown.delaySeconds) "" -}}
+{{- .Values.shutdown.delaySeconds -}}
+{{- else if eq (include "terrastrata.strategy" .) "RollingUpdate" -}}
+5
+{{- else -}}
+0
+{{- end -}}
+{{- end -}}
+
+{{/* Port the process listens on, taken from config.listenAddr ("[host]:port"). */}}
+{{- define "terrastrata.port" -}}
+{{- regexFind "[0-9]+$" .Values.config.listenAddr | required "config.listenAddr must end in a numeric port, e.g. \":8080\"" -}}
+{{- end -}}

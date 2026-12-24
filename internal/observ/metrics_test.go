@@ -6,9 +6,13 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/pascalinthecloud/terrastrata/internal/httpx"
 )
@@ -219,4 +223,61 @@ func scrape(t *testing.T, m *Metrics) string {
 	}
 	b, _ := io.ReadAll(rec.Result().Body)
 	return string(b)
+}
+
+// The dashboard, the alerts and the metrics reference name series in plain text,
+// where a rename or a typo goes unnoticed until someone needs them.
+func TestMetricNamesMatchTheirConsumers(t *testing.T) {
+	descs := make(chan *prometheus.Desc)
+	go func() { NewMetrics().registry.Describe(descs); close(descs) }()
+	exported := map[string]bool{}
+	fqName := regexp.MustCompile(`fqName: "(terrastrata_\w+)"`)
+	for d := range descs {
+		if m := fqName.FindStringSubmatch(d.String()); m != nil {
+			exported[m[1]] = true
+		}
+	}
+	if len(exported) == 0 {
+		t.Fatal("no metrics found")
+	}
+
+	const root = "../../"
+	name := regexp.MustCompile(`\bterrastrata_\w+`)
+	suffix := regexp.MustCompile(`_(bucket|count|sum)$`)
+	mentioned := func(path string) map[string]bool {
+		b, err := os.ReadFile(root + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		names := map[string]bool{}
+		for _, n := range name.FindAllString(string(b), -1) {
+			if !exported[n] {
+				n = suffix.ReplaceAllString(n, "")
+			}
+			names[n] = true
+		}
+		return names
+	}
+
+	const reference = "docs/src/content/docs/reference/metrics.md"
+	for _, path := range []string{
+		reference,
+		"docs/src/content/docs/guides/observability.md",
+		"docs/src/content/docs/guides/troubleshooting.md",
+		"deploy/local/README.md",
+		"deploy/local/grafana/dashboards/terrastrata.json",
+		"deploy/helm/terrastrata/templates/prometheusrule.yaml",
+	} {
+		for n := range mentioned(path) {
+			if !exported[n] {
+				t.Errorf("%s mentions %s, which is not exported", path, n)
+			}
+		}
+	}
+	documented := mentioned(reference)
+	for n := range exported {
+		if !documented[n] {
+			t.Errorf("%s is missing from %s", n, reference)
+		}
+	}
 }

@@ -142,7 +142,7 @@ func NewMetrics() *Metrics {
 		}),
 		cacheSize: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "terrastrata_cache_size_bytes",
-			Help: "Total size of the local filesystem cache, measured on each housekeeping sweep.",
+			Help: "Total size of the local filesystem cache: measured on each housekeeping sweep, estimated in between.",
 		}),
 		cacheBudget: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "terrastrata_cache_max_bytes",
