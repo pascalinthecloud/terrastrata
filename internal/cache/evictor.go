@@ -32,7 +32,8 @@ const (
 // EvictorMetrics records eviction observability. Pass NopEvictorMetrics{} to
 // disable.
 type EvictorMetrics interface {
-	// CacheSize reports the total bytes on disk after a sweep.
+	// CacheSize reports the total bytes on disk: measured by a sweep, estimated
+	// after a write in between.
 	CacheSize(bytes int64)
 	// Evicted reports files and bytes removed by a sweep.
 	Evicted(files int, bytes int64)
@@ -96,7 +97,9 @@ func NewEvictor(root string, maxBytes int64, metrics EvictorMetrics, log *slog.L
 // start can fill the headroom between budget and volume within minutes, and a
 // full volume fails every download until the next sweep comes around.
 func (e *Evictor) Grew(n int64) {
-	if size := e.size.Add(n); e.maxBytes > 0 && size > e.maxBytes {
+	size := e.size.Add(n)
+	e.metrics.CacheSize(size)
+	if e.maxBytes > 0 && size > e.maxBytes {
 		select {
 		case e.nudge <- struct{}{}:
 		default: // one is already queued

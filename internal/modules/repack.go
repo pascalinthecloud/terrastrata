@@ -46,7 +46,8 @@ func repackStripRoot(w io.Writer, r io.Reader, maxUnpacked int64) error {
 
 	gw := gzip.NewWriter(w)
 	tw := tar.NewWriter(gw)
-	tr := tar.NewReader(iox.NewCapReader(gr, maxUnpacked))
+	unpacked := iox.NewCapReader(gr, maxUnpacked)
+	tr := tar.NewReader(unpacked)
 
 	var (
 		root    string
@@ -130,6 +131,17 @@ func repackStripRoot(w io.Writer, r io.Reader, maxUnpacked int64) error {
 
 	if root == "" {
 		return errors.New("modules: archive is empty")
+	}
+
+	// The tar trailer ends the loop above before the gzip trailer has been read.
+	// Its checksum is the only corruption check these bytes come with, so read on
+	// to it. Like gunzip, put up with junk behind the stream (ErrHeader).
+	if _, err := io.Copy(io.Discard, unpacked); err != nil && !errors.Is(err, gzip.ErrHeader) {
+		return fmt.Errorf("modules: read gzip: %w", err)
+	}
+	// Then finish the download, which only counts as complete at its EOF.
+	if _, err := io.Copy(io.Discard, r); err != nil {
+		return fmt.Errorf("modules: read archive: %w", err)
 	}
 	if err := tw.Close(); err != nil {
 		return fmt.Errorf("modules: close tar: %w", err)

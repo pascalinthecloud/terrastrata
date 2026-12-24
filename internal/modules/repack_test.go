@@ -331,3 +331,26 @@ func TestRepackStripRootRejectsNonGzip(t *testing.T) {
 		t.Error("expected an error for a non-gzip body, got nil")
 	}
 }
+
+// The module protocol publishes no checksums, which leaves the gzip trailer as
+// the only thing that can tell a damaged archive from a good one.
+func TestRepackStripRootChecksTheGzipTrailer(t *testing.T) {
+	good := makeTarGz(t, []tarEntry{{name: "repo-abc/main.tf", body: "ok"}})
+
+	flipped := bytes.Clone(good)
+	flipped[len(flipped)-8] ^= 0xff // first byte of the CRC-32
+	if err := repackStripRoot(io.Discard, bytes.NewReader(flipped), 1<<20); !errors.Is(err, gzip.ErrChecksum) {
+		t.Errorf("wrong checksum: err = %v, want %v", err, gzip.ErrChecksum)
+	}
+	if err := repackStripRoot(io.Discard, bytes.NewReader(good[:len(good)-4]), 1<<20); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("cut-off trailer: err = %v, want %v", err, io.ErrUnexpectedEOF)
+	}
+
+	src := bytes.NewReader(append(bytes.Clone(good), strings.Repeat("junk", 5000)...))
+	if err := repackStripRoot(io.Discard, src, 1<<20); err != nil {
+		t.Errorf("junk after the stream: %v", err)
+	}
+	if src.Len() != 0 {
+		t.Errorf("%d bytes left unread, so the download would count as abandoned", src.Len())
+	}
+}

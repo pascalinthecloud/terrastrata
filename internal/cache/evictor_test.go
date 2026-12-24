@@ -209,3 +209,16 @@ func TestEvictorSweepsWhenWritesCrossTheBudget(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// Sweeps are minutes apart; the gauge should not be that far behind.
+func TestEvictorReportsGrowthBetweenSweeps(t *testing.T) {
+	root := t.TempDir()
+	writeSized(t, root, "a", 100, time.Now())
+	m := &recEvictMetrics{}
+	e := NewEvictor(root, 0, m, discardLogger())
+	e.sweep()
+	e.Grew(50)
+	if m.lastSize != 150 {
+		t.Errorf("size = %d after a write, want 150", m.lastSize)
+	}
+}
