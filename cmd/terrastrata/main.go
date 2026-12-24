@@ -10,15 +10,19 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/pascalinthecloud/terrastrata/internal/cache"
 	"github.com/pascalinthecloud/terrastrata/internal/config"
+	"github.com/pascalinthecloud/terrastrata/internal/fetch"
 	"github.com/pascalinthecloud/terrastrata/internal/httpx"
 	"github.com/pascalinthecloud/terrastrata/internal/mirror"
 	"github.com/pascalinthecloud/terrastrata/internal/modules"
@@ -32,6 +36,10 @@ var (
 	commit  = "none"
 	date    = "unknown"
 )
+
+// clientStallTimeout is how long a client may accept no data before its
+// connection is cut.
+const clientStallTimeout = time.Minute
 
 func main() {
 	if err := run(); err != nil {
@@ -56,69 +64,69 @@ func run() error {
 	logger := observ.NewLogger(os.Stdout, cfg.LogLevel)
 	slog.SetDefault(logger)
 
-	// Cache: local layer always present; S3 added as the durable layer when
-	// configured. Layered handles a nil durable layer transparently. Access
-	// tracking (an extra syscall per read) is only enabled when eviction needs
-	// the LRU signal.
-	var localOpts []cache.LocalOption
-	if cfg.CacheMaxBytes > 0 {
-		localOpts = append(localOpts, cache.WithAccessTracking())
-	}
-	local, err := cache.NewLocal(cfg.CacheDir, localOpts...)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	// Give the signals their default effect back once shutdown has begun, so that
+	// a second one ends the process right away.
+	context.AfterFunc(ctx, stop)
+
+	a, err := newApp(ctx, cfg, logger)
 	if err != nil {
 		return err
 	}
-	var durable cache.Cache
-	if cfg.S3.Enabled() {
-		s3c, err := cache.NewS3(context.Background(), cfg.S3)
-		if err != nil {
-			return err
-		}
-		durable = s3c
-		logger.Info("durable S3 cache enabled",
-			"bucket", cfg.S3.Bucket, "endpoint", cfg.S3.Endpoint,
-			"static_credentials", cfg.S3.AccessKey != "")
+	ln, err := net.Listen("tcp", cfg.ListenAddr)
+	if err != nil {
+		return err
 	}
+	return a.run(ctx, ln)
+}
+
+// app is the wired-up service.
+type app struct {
+	cfg     config.Config
+	log     *slog.Logger
+	metrics *observ.Metrics
+	cache   *cache.Layered
+	evictor *cache.Evictor
+	mirror  *mirror.Handler
+	srv     *http.Server
+}
+
+// newApp builds the service from its configuration. Nothing runs yet.
+func newApp(ctx context.Context, cfg config.Config, logger *slog.Logger) (*app, error) {
 	metrics := observ.NewMetrics()
+	metrics.SetBuildInfo(version, commit)
+	metrics.SetCacheBudget(cfg.CacheMaxBytes)
+	userAgent := "terrastrata/" + version
 
 	// One upstream client per mirrored registry. They share the cache, which is
 	// safe because every cache key is namespaced by hostname.
 	upstreams := make(map[string]*mirror.Upstream, len(cfg.Upstreams))
 	for _, up := range cfg.Upstreams {
-		upstreams[up.Hostname] = mirror.NewUpstream(up.Base, "terrastrata/"+version, cfg.UpstreamTimeout)
+		hostname := strings.ToLower(up.Hostname)
+		upstreams[hostname] = mirror.NewUpstream(up.Base, userAgent, cfg.UpstreamTimeout,
+			fetch.WithMetrics(hostname, metrics))
 	}
 
-	// Verify archives coming back from the durable layer. That layer is shared,
-	// outlives every replica, and is writable by anything holding the bucket
-	// credentials, so it is the one cache input this process did not produce and
-	// check itself. The verifier needs to read the archives index back through
-	// the whole cache, which is why it closes over blobCache: the closure only
-	// runs during a Get, long after the assignment below.
-	var blobCache *cache.Layered
-	var layeredOpts []cache.LayeredOption
-	if durable != nil {
-		verifier := mirror.DurableVerifier(cacheReaderFunc(func(ctx context.Context, key string) (io.ReadCloser, bool, error) {
-			return blobCache.Get(ctx, key)
-		}), upstreams, logger)
-		layeredOpts = append(layeredOpts,
-			cache.WithDurableVerifier(verifier),
-			cache.WithIntegrityMetrics(metrics),
-		)
+	evictor := cache.NewEvictor(cfg.CacheDir, cfg.CacheMaxBytes, metrics, logger)
+	blobCache, err := newCache(ctx, cfg, upstreams, evictor, metrics, logger)
+	if err != nil {
+		return nil, err
 	}
-	blobCache = cache.NewLayered(local, durable, logger, layeredOpts...)
 
+	// Stage archives under the cache dir: the container root filesystem is
+	// read-only, so this is the writable volume available for verification.
+	stagingDir := filepath.Join(cfg.CacheDir, ".staging")
 	handler, err := mirror.NewHandler(mirror.Options{
-		Cache:     blobCache,
-		Upstreams: upstreams,
-		Metrics:   metrics,
-		// Stage zips under the cache dir: the container root filesystem is
-		// read-only, so this is the writable volume available for verification.
-		StagingDir: filepath.Join(cfg.CacheDir, ".staging"),
+		Cache:      blobCache,
+		Upstreams:  upstreams,
+		Metrics:    metrics,
+		StagingDir: stagingDir,
 		IndexTTL:   cfg.IndexTTL,
 		Logger:     logger,
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	// Optional module registry. Unlike providers there is no mirror protocol
@@ -127,10 +135,11 @@ func run() error {
 	var modHandler *modules.Handler
 	if cfg.Modules.Enabled {
 		modHandler, err = modules.NewHandler(modules.Options{
-			Cache:       blobCache,
-			Upstream:    modules.NewUpstream(cfg.Modules.UpstreamBase, "terrastrata/"+version, cfg.UpstreamTimeout, logger),
+			Cache: blobCache,
+			Upstream: modules.NewUpstream(cfg.Modules.UpstreamBase, userAgent, cfg.UpstreamTimeout, logger,
+				fetch.WithMetrics(hostOf(cfg.Modules.UpstreamBase), metrics)),
 			Metrics:     metrics,
-			StagingDir:  filepath.Join(cfg.CacheDir, ".staging"),
+			StagingDir:  stagingDir,
 			VersionsTTL: cfg.IndexTTL,
 			// The archive route cannot carry a bearer header (Terraform sends
 			// none on the X-Terraform-Get fetch), so the token is used to sign
@@ -139,50 +148,153 @@ func run() error {
 			Logger:    logger,
 		})
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
 
-	srv := buildServer(cfg, handler, modHandler, metrics, logger)
+	return &app{
+		cfg:     cfg,
+		log:     logger,
+		metrics: metrics,
+		cache:   blobCache,
+		evictor: evictor,
+		mirror:  handler,
+		srv:     buildServer(cfg, handler, modHandler, metrics, logger),
+	}, nil
+}
 
+// newCache composes the cache layers: local always, S3 as the durable layer when
+// configured.
+func newCache(ctx context.Context, cfg config.Config, upstreams map[string]*mirror.Upstream, evictor *cache.Evictor, metrics *observ.Metrics, logger *slog.Logger) (*cache.Layered, error) {
+	localOpts := []cache.LocalOption{cache.WithWriteObserver(evictor.Grew)}
+	// Access tracking costs a syscall per read, and only eviction needs it.
+	if cfg.CacheMaxBytes > 0 {
+		localOpts = append(localOpts, cache.WithAccessTracking())
+	}
+	local, err := cache.NewLocal(cfg.CacheDir, localOpts...)
+	if err != nil {
+		return nil, err
+	}
+	if !cfg.S3.Enabled() {
+		return cache.NewLayered(local, nil, logger, cache.WithMetrics(metrics)), nil
+	}
+
+	durable, err := cache.NewS3(ctx, cfg.S3)
+	if err != nil {
+		return nil, err
+	}
+	logger.Info("durable S3 cache enabled",
+		"bucket", cfg.S3.Bucket, "endpoint", cfg.S3.Endpoint,
+		"static_credentials", cfg.S3.AccessKey != "")
+
+	// Verify what comes back from the durable layer. That layer is shared,
+	// outlives every replica, and is writable by anything holding the bucket
+	// credentials, so it is the one cache input this process did not produce and
+	// check itself. The verifier needs to read the archives index back through
+	// the whole cache, which is why it closes over layered: the closure only
+	// runs during a Get, long after the assignment below.
+	var layered *cache.Layered
+	verifier := mirror.DurableVerifier(mirror.VerifierOptions{
+		Index: cacheReaderFunc(func(ctx context.Context, key string) (io.ReadCloser, bool, error) {
+			return layered.Get(ctx, key)
+		}),
+		Upstreams:    upstreams,
+		OnUnverified: metrics.ArchiveUnverified,
+		Logger:       logger,
+	})
+	layered = cache.NewLayered(local, durable, logger,
+		cache.WithMetrics(metrics), cache.WithDurableVerifier(verifier))
+	return layered, nil
+}
+
+// run serves on ln until ctx is cancelled (termination signal), then shuts down.
+func (a *app) run(ctx context.Context, ln net.Listener) error {
 	// Log every mirrored registry: with several configured, "which hostname maps
 	// where" is the first thing to check when a client gets an unexpected 404.
-	served := make([]string, 0, len(cfg.Upstreams))
-	for _, up := range cfg.Upstreams {
-		served = append(served, up.Hostname+" -> "+up.Base)
+	served := make([]string, 0, len(a.cfg.Upstreams))
+	for _, up := range a.cfg.Upstreams {
+		served = append(served, up.Hostname+" -> "+redact(up.Base))
 	}
-
-	logger.Info("starting terrastrata",
+	a.log.Info("starting terrastrata",
 		"version", version,
-		"addr", cfg.ListenAddr,
+		"commit", commit,
+		"addr", ln.Addr().String(),
 		"upstreams", served,
-		"cache_dir", cfg.CacheDir,
-		"s3", cfg.S3.Enabled(),
-		"auth", cfg.AuthToken != "",
-		"index_ttl", cfg.IndexTTL,
-		"prewarm", len(cfg.PrewarmProviders),
-		"cache_max_bytes", cfg.CacheMaxBytes,
-		"modules", cfg.Modules.Enabled,
+		"cache_dir", a.cfg.CacheDir,
+		"s3", a.cfg.S3.Enabled(),
+		"auth", a.cfg.AuthToken != "",
+		"index_ttl", a.cfg.IndexTTL,
+		"prewarm", len(a.cfg.PrewarmProviders),
+		"cache_max_bytes", a.cfg.CacheMaxBytes,
+		"modules", a.cfg.Modules.Enabled,
 	)
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
-	// Bound the local cache when a budget is configured (evicts LRU files).
-	if cfg.CacheMaxBytes > 0 {
-		evictor := cache.NewEvictor(cfg.CacheDir, cfg.CacheMaxBytes, metrics, logger)
-		go evictor.Run(ctx)
-	}
+	// Runs without a size budget too: the cache still needs measuring, and
+	// leftovers of a crash still need clearing out.
+	go a.evictor.Run(ctx)
 
 	// Pre-warm in the background so it never blocks startup or /health. It
 	// replays requests against the raw mirror routes (no auth/middleware).
-	if len(cfg.PrewarmProviders) > 0 {
+	if len(a.cfg.PrewarmProviders) > 0 {
 		mirrorMux := http.NewServeMux()
-		handler.Routes(mirrorMux)
-		go prewarm.Run(ctx, mirrorMux, cfg.MirrorHostname, cfg.PrewarmProviders, cfg.PrewarmPlatforms, metrics, logger)
+		a.mirror.Routes(mirrorMux)
+		go prewarm.Run(ctx, mirrorMux, a.cfg.MirrorHostname, a.cfg.PrewarmProviders, a.cfg.PrewarmPlatforms, a.metrics, a.log)
 	}
 
-	return serve(ctx, srv, logger)
+	errCh := make(chan error, 1)
+	go func() { errCh <- a.srv.Serve(ln) }()
+	select {
+	case err := <-errCh:
+		return err
+	case <-ctx.Done():
+	}
+	return a.shutdown()
+}
+
+// shutdown ends the service in the order that loses the least: first give load
+// balancers time to stop sending requests, then finish the requests in progress,
+// then the uploads those requests started.
+func (a *app) shutdown() error {
+	if a.cfg.ShutdownDelay > 0 {
+		a.log.Info("shutdown signal received, still serving while load balancers catch up", "delay", a.cfg.ShutdownDelay)
+		time.Sleep(a.cfg.ShutdownDelay)
+	}
+	a.log.Info("shutting down, draining connections", "timeout", a.cfg.ShutdownTimeout)
+
+	ctx, cancel := context.WithTimeout(context.Background(), a.cfg.ShutdownTimeout)
+	defer cancel()
+
+	var errs []error
+	if err := a.srv.Shutdown(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("graceful shutdown failed, cutting off the remaining connections: %w", err))
+		_ = a.srv.Close()
+	}
+	if err := a.cache.Drain(ctx); err != nil {
+		errs = append(errs, err)
+	}
+	if err := errors.Join(errs...); err != nil {
+		return err
+	}
+	a.log.Info("shutdown complete")
+	return nil
+}
+
+// hostOf returns the host of a validated base URL, as a metric label.
+func hostOf(base string) string {
+	u, err := url.Parse(base)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(u.Host)
+}
+
+// redact strips credentials from a validated base URL for logging.
+func redact(base string) string {
+	u, err := url.Parse(base)
+	if err != nil {
+		return ""
+	}
+	return fetch.Redact(u)
 }
 
 // buildServer assembles the routing tree and the hardened http.Server.
@@ -230,12 +342,12 @@ func buildServer(cfg config.Config, h *mirror.Handler, mods *modules.Handler, me
 	})
 
 	// Recovery sits innermost so the 500 it writes lands in the shared
-	// ResponseRecorder and panicking requests still show up in metrics and the
-	// access log (both do their accounting after next.ServeHTTP returns).
+	// ResponseRecorder and shows up in metrics and the access log.
 	handler := httpx.Chain(root,
+		httpx.StalledClients(clientStallTimeout),
 		httpx.RequestID,
 		metrics.Middleware, // creates the ResponseRecorder reused downstream
-		httpx.Logging(logger),
+		httpx.Logging(logger, "/health", "/metrics"),
 		httpx.Recovery(logger),
 	)
 
@@ -244,38 +356,15 @@ func buildServer(cfg config.Config, h *mirror.Handler, mods *modules.Handler, me
 		Handler: handler,
 		// Slowloris protection without capping large zip transfers: bound the
 		// time to read headers and keep-alive idle, but leave WriteTimeout off so
-		// big downloads on slow links are not severed mid-stream.
+		// big downloads on slow links are not severed mid-stream. StalledClients
+		// covers clients that stop reading altogether.
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       120 * time.Second,
-		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
+		// Requests consist of a path and a handful of headers.
+		MaxHeaderBytes: 64 << 10,
+		ErrorLog:       slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
 	}
-}
-
-// serve runs the server until ctx is cancelled (termination signal), then drains
-// connections.
-func serve(ctx context.Context, srv *http.Server, logger *slog.Logger) error {
-	errCh := make(chan error, 1)
-	go func() {
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
-		}
-	}()
-
-	select {
-	case err := <-errCh:
-		return err
-	case <-ctx.Done():
-		logger.Info("shutdown signal received, draining connections")
-	}
-
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	if err := srv.Shutdown(shutdownCtx); err != nil {
-		return fmt.Errorf("graceful shutdown failed: %w", err)
-	}
-	logger.Info("shutdown complete")
-	return nil
 }
 
 // cacheReaderFunc adapts a function to mirror.CacheReader.

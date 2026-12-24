@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net/http"
 	"path"
+	"runtime/debug"
 	"strings"
 	"sync"
 
@@ -106,7 +107,7 @@ func Run(ctx context.Context, handler http.Handler, hostname string, providers, 
 func warmProvider(ctx context.Context, handler http.Handler, e Entry, platforms []string, metrics Metrics, log *slog.Logger) {
 	base := "/" + e.Hostname + "/" + e.Namespace + "/" + e.Type
 
-	status := warm(ctx, handler, base+"/index.json")
+	status := warm(ctx, handler, base+"/index.json", log)
 	metrics.PrewarmResult("versions", status == http.StatusOK)
 	if status != http.StatusOK {
 		log.Warn("prewarm versions failed", "provider", e.Namespace+"/"+e.Type, "status", status)
@@ -117,7 +118,7 @@ func warmProvider(ctx context.Context, handler http.Handler, e Entry, platforms 
 	}
 
 	archivesPath := base + "/" + e.Version + ".json"
-	status, body := fetch(ctx, handler, archivesPath)
+	status, body := fetch(ctx, handler, archivesPath, log)
 	metrics.PrewarmResult("archives", status == http.StatusOK)
 	if status != http.StatusOK {
 		log.Warn("prewarm archives failed", "provider", e.Namespace+"/"+e.Type, "version", e.Version, "status", status)
@@ -135,10 +136,14 @@ func warmProvider(ctx context.Context, handler http.Handler, e Entry, platforms 
 	for _, plat := range platforms {
 		arch, ok := idx.Archives[plat]
 		if !ok {
+			// Most likely a typo in PREWARM_PLATFORMS, which would otherwise only
+			// show up as a cold cache.
+			log.Warn("prewarm skip, version is not published for platform",
+				"provider", e.Namespace+"/"+e.Type, "version", e.Version, "platform", plat)
 			continue
 		}
 		zipPath := dir + "/" + arch.URL
-		status := warm(ctx, handler, zipPath)
+		status := warm(ctx, handler, zipPath, log)
 		metrics.PrewarmResult("zip", status == http.StatusOK)
 		if status != http.StatusOK {
 			log.Warn("prewarm zip failed", "version", e.Version, "platform", plat, "status", status)
@@ -151,18 +156,34 @@ func warmProvider(ctx context.Context, handler http.Handler, e Entry, platforms 
 // warm issues an in-process GET and discards the body (so large zips are never
 // buffered here — the handler still streams them to the cache). Returns the
 // status code.
-func warm(ctx context.Context, handler http.Handler, urlPath string) int {
-	rw := &respWriter{out: io.Discard}
-	handler.ServeHTTP(rw, newRequest(ctx, urlPath))
-	return rw.statusOrOK()
+func warm(ctx context.Context, handler http.Handler, urlPath string, log *slog.Logger) int {
+	return serve(ctx, handler, urlPath, io.Discard, log)
 }
 
 // fetch issues an in-process GET and captures the (small) JSON body.
-func fetch(ctx context.Context, handler http.Handler, urlPath string) (int, []byte) {
+func fetch(ctx context.Context, handler http.Handler, urlPath string, log *slog.Logger) (int, []byte) {
 	var buf strings.Builder
-	rw := &respWriter{out: &buf}
+	status := serve(ctx, handler, urlPath, &buf, log)
+	return status, []byte(buf.String())
+}
+
+// serve runs one request. There is no server around the handler here to catch a
+// panic, and handlers do panic on purpose: http.ErrAbortHandler is how one breaks
+// off a response it cannot complete. Either way the resource was not warmed.
+func serve(ctx context.Context, handler http.Handler, urlPath string, out io.Writer, log *slog.Logger) (status int) {
+	defer func() {
+		v := recover()
+		if v == nil {
+			return
+		}
+		status = http.StatusInternalServerError
+		if v != http.ErrAbortHandler { //nolint:errorlint // a sentinel, compared as net/http does
+			log.Error("panic recovered", "err", v, "path", urlPath, "stack", string(debug.Stack()))
+		}
+	}()
+	rw := &respWriter{out: out}
 	handler.ServeHTTP(rw, newRequest(ctx, urlPath))
-	return rw.statusOrOK(), []byte(buf.String())
+	return rw.statusOrOK()
 }
 
 func newRequest(ctx context.Context, urlPath string) *http.Request {

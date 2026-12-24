@@ -2,12 +2,14 @@ package cache
 
 import (
 	"context"
+	"errors"
 	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -18,6 +20,13 @@ const (
 	// evictLowWaterFraction is the fraction of the budget we evict down to once
 	// the cache exceeds it. The gap (hysteresis) avoids evicting on every sweep.
 	evictLowWaterFraction = 0.90
+
+	// orphanAge is how long a temp or staging file must sit untouched before it
+	// counts as left behind by a crash. A download in progress is written to at
+	// least once per stall timeout, so an hour of silence is far beyond any live
+	// one — including those of other replicas sharing an RWX volume, which rules
+	// out simply wiping the staging directory at startup.
+	orphanAge = time.Hour
 )
 
 // EvictorMetrics records eviction observability. Pass NopEvictorMetrics{} to
@@ -38,22 +47,31 @@ func (NopEvictorMetrics) CacheSize(int64) {}
 // Evicted implements EvictorMetrics and does nothing.
 func (NopEvictorMetrics) Evicted(int, int64) {}
 
-// Evictor bounds the local filesystem cache to a byte budget by deleting
-// least-recently-used files (by mtime, which Local touches on every read). It is
-// safe to run alongside reads and writes: deleting a file a reader already
+// Evictor is the local cache's housekeeper. On every sweep it measures the
+// cache, removes temp files orphaned by a crash, and — when a budget is set —
+// deletes least-recently-used files (by mtime, which Local touches on every
+// read) until the cache fits.
+//
+// It is safe to run alongside reads and writes: deleting a file a reader already
 // opened is harmless on Unix, and a deleted-then-requested object is simply
 // re-fetched as a miss.
 type Evictor struct {
 	root     string
-	maxBytes int64
+	maxBytes int64 // zero or less: measure and clean up, but never evict
 	interval time.Duration
 	skipDir  string // staging dir, excluded from the cache size
 	metrics  EvictorMetrics
 	log      *slog.Logger
+
+	// size estimates the cache between sweeps: the last measurement plus what
+	// has been written since.
+	size atomic.Int64
+	// nudge asks Run for a sweep ahead of schedule.
+	nudge chan struct{}
 }
 
 // NewEvictor returns an Evictor for the cache rooted at root with the given byte
-// budget. A non-positive maxBytes disables eviction.
+// budget. A non-positive maxBytes disables eviction but not the housekeeping.
 func NewEvictor(root string, maxBytes int64, metrics EvictorMetrics, log *slog.Logger) *Evictor {
 	if metrics == nil {
 		metrics = NopEvictorMetrics{}
@@ -69,12 +87,27 @@ func NewEvictor(root string, maxBytes int64, metrics EvictorMetrics, log *slog.L
 		skipDir:  filepath.Join(abs, ".staging"),
 		metrics:  metrics,
 		log:      log,
+		nudge:    make(chan struct{}, 1),
 	}
 }
 
-// Run sweeps once immediately, then every interval until ctx is cancelled.
+// Grew tells the evictor that n bytes were written to the cache. Crossing the
+// budget triggers a sweep right away: at the regular interval alone, a cold
+// start can fill the headroom between budget and volume within minutes, and a
+// full volume fails every download until the next sweep comes around.
+func (e *Evictor) Grew(n int64) {
+	if size := e.size.Add(n); e.maxBytes > 0 && size > e.maxBytes {
+		select {
+		case e.nudge <- struct{}{}:
+		default: // one is already queued
+		}
+	}
+}
+
+// Run sweeps once immediately, then every interval or when nudged, until ctx is
+// cancelled.
 func (e *Evictor) Run(ctx context.Context) {
-	e.log.Info("cache evictor started", "max_bytes", e.maxBytes, "interval", e.interval)
+	e.log.Info("cache housekeeping started", "max_bytes", e.maxBytes, "interval", e.interval)
 	e.sweep()
 	t := time.NewTicker(e.interval)
 	defer t.Stop()
@@ -83,8 +116,9 @@ func (e *Evictor) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			e.sweep()
+		case <-e.nudge:
 		}
+		e.sweep()
 	}
 }
 
@@ -101,11 +135,17 @@ type fileEntry struct {
 // collection of a sorted file list happens only when an eviction is actually
 // needed.
 func (e *Evictor) sweep() {
+	e.removeOrphans()
+
+	before := e.size.Load()
 	total, err := e.totalSize()
 	if err != nil {
 		e.log.Warn("cache evictor scan failed", "err", err)
 		return
 	}
+	// Correct the estimate rather than overwrite it, so that what was written
+	// during the scan still counts. Counting it twice only costs an extra sweep.
+	e.size.Add(total - before)
 	e.metrics.CacheSize(total)
 	if e.maxBytes <= 0 || total <= e.maxBytes {
 		return
@@ -140,25 +180,78 @@ func (e *Evictor) sweep() {
 
 	if evictedFiles > 0 {
 		e.metrics.Evicted(evictedFiles, evictedBytes)
+		e.size.Add(-evictedBytes)
 		e.metrics.CacheSize(total)
 		e.log.Info("cache eviction", "files", evictedFiles, "bytes", evictedBytes, "remaining_bytes", total)
 	}
 }
 
+// removeOrphans deletes temp and staging files whose writer is long gone. They
+// count towards neither the reported size nor the budget, so without this a
+// process that keeps getting killed mid-download fills the volume with files
+// nothing will ever evict.
+func (e *Evictor) removeOrphans() {
+	var (
+		cutoff = time.Now().Add(-orphanAge)
+		files  int
+		bytes  int64
+	)
+	_ = e.walk(func(path string, d fs.DirEntry) error {
+		if d.IsDir() {
+			return nil
+		}
+		if filepath.Dir(path) != e.skipDir && !strings.HasPrefix(d.Name(), tempPrefix) {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil || !info.Mode().IsRegular() || info.ModTime().After(cutoff) {
+			return nil
+		}
+		if err := os.Remove(path); err != nil {
+			e.log.Warn("could not remove orphaned temp file", "path", path, "err", err)
+			return nil
+		}
+		files++
+		bytes += info.Size()
+		return nil
+	})
+	if files > 0 {
+		e.log.Info("removed temp files orphaned by a crash", "files", files, "bytes", bytes)
+	}
+}
+
+// walk visits everything under the root. An entry that cannot be read is skipped
+// rather than ending the walk: a volume's lost+found directory, readable only by
+// root, would otherwise disable eviction for good.
+func (e *Evictor) walk(visit func(path string, d fs.DirEntry) error) error {
+	return filepath.WalkDir(e.root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if path == e.root {
+				return err
+			}
+			if !errors.Is(err, fs.ErrNotExist) { // not just a race with a delete
+				e.log.Debug("cache scan skipped an unreadable entry", "path", path, "err", err)
+			}
+			if d != nil && d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		return visit(path, d)
+	})
+}
+
 // walkFiles invokes visit for every cached file under the root, excluding the
 // staging dir and in-progress temp files.
 func (e *Evictor) walkFiles(visit func(path string, info fs.FileInfo)) error {
-	return filepath.WalkDir(e.root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
+	return e.walk(func(path string, d fs.DirEntry) error {
 		if d.IsDir() {
 			if path == e.skipDir {
 				return fs.SkipDir
 			}
 			return nil
 		}
-		if strings.HasPrefix(d.Name(), ".tmp-") {
+		if strings.HasPrefix(d.Name(), tempPrefix) {
 			return nil // an atomic Put in progress
 		}
 		info, err := d.Info()

@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -95,7 +94,7 @@ func newTestHandlerTTL(t *testing.T, base string, ttl time.Duration) *Handler {
 		t.Fatalf("NewLocal: %v", err)
 	}
 	u := NewUpstream(base, "terrastrata-test", 5*time.Second)
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	log := discardLogger()
 	h, err := NewHandler(Options{
 		Cache:      c,
 		Upstreams:  SingleUpstream("registry.terraform.io", u),
@@ -643,7 +642,7 @@ func newMultiTestHandler(t *testing.T, hosts map[string]string) *Handler {
 		Upstreams:  ups,
 		Metrics:    NopMetrics{},
 		StagingDir: t.TempDir(),
-		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Logger:     discardLogger(),
 	})
 	if err != nil {
 		t.Fatalf("NewHandler: %v", err)
@@ -749,7 +748,7 @@ func TestMixedCaseConfiguredHostnameMatches(t *testing.T) {
 }
 
 func TestNewHandlerRejectsEmptyUpstreams(t *testing.T) {
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	log := discardLogger()
 	if _, err := NewHandler(Options{StagingDir: t.TempDir(), Logger: log}); err == nil {
 		t.Error("expected an error with no upstreams configured, got nil")
 	}

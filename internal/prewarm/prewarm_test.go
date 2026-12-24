@@ -183,3 +183,27 @@ func TestRunSkipsInvalidEntries(t *testing.T) {
 	// Must not panic on a malformed entry; it is logged and skipped.
 	Run(context.Background(), mux, "registry.terraform.io", []string{"not-a-valid-entry-with-too/many/slashes/here"}, []string{"linux_amd64"}, NopMetrics{}, log)
 }
+
+// Warming runs on a bare goroutine: a panicking handler must cost one resource,
+// not the process.
+func TestRunSurvivesAPanickingHandler(t *testing.T) {
+	var results atomic.Int64
+	h := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("partial"))
+		panic(http.ErrAbortHandler)
+	})
+	Run(context.Background(), h, "", []string{"hashicorp/null", "hashicorp/random"}, nil,
+		resultFunc(func(_ string, ok bool) {
+			if ok {
+				t.Error("an aborted response was counted as warmed")
+			}
+			results.Add(1)
+		}), slog.New(slog.DiscardHandler))
+	if n := results.Load(); n != 2 {
+		t.Errorf("results = %d, want 2", n)
+	}
+}
+
+type resultFunc func(resource string, ok bool)
+
+func (f resultFunc) PrewarmResult(resource string, ok bool) { f(resource, ok) }

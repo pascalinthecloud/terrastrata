@@ -3,6 +3,7 @@ package modules
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -221,9 +222,44 @@ func TestUpstreamRefusesAPlaintextAdvertisedPath(t *testing.T) {
 func TestDiscoveryEndpointIsBuiltFromTheBase(t *testing.T) {
 	reg := newDiscoveryRegistry(t, defaultModulesPath, defaultModulesPath)
 	u := NewUpstream(reg.server.URL, "terrastrata-test", 5*time.Second, nil)
-	got := u.modulesAPI(context.Background())
+	got, guessed := u.modulesAPI(context.Background())
 	want := fmt.Sprintf("%s%s", reg.server.URL, defaultModulesPath)
-	if got != want {
-		t.Errorf("modulesAPI = %q, want %q", got, want)
+	if got != want || guessed {
+		t.Errorf("modulesAPI = %q (guessed %v), want %q (false)", got, guessed, want)
+	}
+}
+
+// While discovery fails without a verdict, requests go to a guessed path. A 404
+// from there must not be reported as "no such module": that is a definitive
+// answer, for which clients are refused even a stale copy.
+func TestDiscoveryOutageIsNotReportedAsAMissingModule(t *testing.T) {
+	const apiPath = "/artifactory/v1/modules/"
+	reg := newDiscoveryRegistry(t, apiPath, apiPath)
+	reg.discoveryStatus = http.StatusServiceUnavailable
+	u := NewUpstream(reg.server.URL, "terrastrata-test", 5*time.Second, nil)
+
+	_, err := u.ListVersions(context.Background(), testCoords(t))
+	if err == nil || errors.Is(err, ErrNotFound) {
+		t.Fatalf("err = %v, want a failure that is not ErrNotFound", err)
+	}
+
+	// The cooldown is short in this state, and the registry is found once it is
+	// back.
+	reg.discoveryStatus = http.StatusOK
+	u.mu.Lock()
+	u.lastAttempt = time.Now().Add(-discoveryErrorRetryAfter)
+	u.mu.Unlock()
+	if _, err := u.ListVersions(context.Background(), testCoords(t)); err != nil {
+		t.Errorf("ListVersions after recovery: %v", err)
+	}
+}
+
+// Without discovery on offer the default path is all there is, so its 404 counts.
+func TestMissingModuleOnTheDefaultPathIsNotFound(t *testing.T) {
+	reg := newDiscoveryRegistry(t, "/elsewhere/", "")
+	reg.discoveryStatus = http.StatusNotFound
+	u := NewUpstream(reg.server.URL, "terrastrata-test", 5*time.Second, nil)
+	if _, err := u.ListVersions(context.Background(), testCoords(t)); !errors.Is(err, ErrNotFound) {
+		t.Errorf("err = %v, want ErrNotFound", err)
 	}
 }

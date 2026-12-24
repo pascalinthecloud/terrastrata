@@ -7,6 +7,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
@@ -58,7 +59,7 @@ func (f *fakeS3) PutObject(_ context.Context, in *s3.PutObjectInput, _ ...func(*
 }
 
 func newTestS3(fake *fakeS3, prefix string) *S3 {
-	return &S3{client: fake, bucket: "test-bucket", prefix: strings.Trim(prefix, "/")}
+	return &S3{client: fake, bucket: "test-bucket", prefix: strings.Trim(prefix, "/"), firstByte: time.Second}
 }
 
 func TestS3PutThenGetRoundtrip(t *testing.T) {
@@ -144,5 +145,23 @@ func TestNewS3TrimsPrefixSlashes(t *testing.T) {
 	}
 	if s.prefix != "deep/prefix" {
 		t.Errorf("prefix = %q, want slashes trimmed", s.prefix)
+	}
+}
+
+// hungS3 never answers, like a bucket behind a black-holed route.
+type hungS3 struct{ fakeS3 }
+
+func (*hungS3) GetObject(ctx context.Context, _ *s3.GetObjectInput, _ ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// The bucket is an optimization. One that hangs must not take the request down
+// with it, since upstream may be perfectly fine.
+func TestS3GetGivesUpOnAHungBucket(t *testing.T) {
+	c := &S3{client: &hungS3{}, bucket: "b", firstByte: 20 * time.Millisecond}
+	_, hit, err := c.Get(context.Background(), "k")
+	if hit || !errors.Is(err, errS3Timeout) {
+		t.Errorf("Get = hit %v, err %v; want errS3Timeout", hit, err)
 	}
 }

@@ -11,11 +11,16 @@ import (
 	"time"
 )
 
+// tempPrefix marks a write in progress. A file still carrying it long after its
+// last write was orphaned by a crash; see Evictor.
+const tempPrefix = ".tmp-"
+
 // Local is a filesystem-backed Cache rooted at a single directory. It is the
 // fast, primary cache layer (typically a Kubernetes PVC).
 type Local struct {
 	root        string
 	trackAccess bool // touch mtime on read so the evictor can do LRU
+	onWrite     func(bytes int64)
 }
 
 // LocalOption configures a Local cache.
@@ -26,6 +31,12 @@ type LocalOption func(*Local)
 // is only worth enabling when eviction is active.
 func WithAccessTracking() LocalOption {
 	return func(l *Local) { l.trackAccess = true }
+}
+
+// WithWriteObserver calls fn with the size of every object stored, which is how
+// the evictor learns that the cache grew without waiting for its next sweep.
+func WithWriteObserver(fn func(bytes int64)) LocalOption {
+	return func(l *Local) { l.onWrite = fn }
 }
 
 // NewLocal returns a Local cache rooted at dir, creating the directory if needed.
@@ -73,6 +84,12 @@ func (l *Local) Get(_ context.Context, key string) (io.ReadCloser, bool, error) 
 		}
 		return nil, false, fmt.Errorf("cache: open %q: %w", key, err)
 	}
+	// Only a regular file is an object. A key that happens to name a directory
+	// opens fine and fails on the first read, after the headers have been sent.
+	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, false, nil
+	}
 	// When eviction is active, touch the modification time so it tracks last
 	// access: the size-based evictor uses mtime as an LRU signal (filesystem
 	// atime is unreliable under the common noatime/relatime mounts). This is one
@@ -99,7 +116,7 @@ func (l *Local) Put(_ context.Context, key string, r io.Reader) error {
 		return fmt.Errorf("cache: create dir for %q: %w", key, err)
 	}
 
-	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	tmp, err := os.CreateTemp(dir, tempPrefix+"*")
 	if err != nil {
 		return fmt.Errorf("cache: temp file for %q: %w", key, err)
 	}
@@ -107,7 +124,8 @@ func (l *Local) Put(_ context.Context, key string, r io.Reader) error {
 	// Best-effort cleanup if we bail out before the rename succeeds.
 	defer func() { _ = os.Remove(tmpName) }()
 
-	if _, err := io.Copy(tmp, r); err != nil {
+	size, err := io.Copy(tmp, r)
+	if err != nil {
 		_ = tmp.Close()
 		return fmt.Errorf("cache: write %q: %w", key, err)
 	}
@@ -121,24 +139,12 @@ func (l *Local) Put(_ context.Context, key string, r io.Reader) error {
 	if err := os.Rename(tmpName, path); err != nil {
 		return fmt.Errorf("cache: commit %q: %w", key, err)
 	}
+	if l.onWrite != nil {
+		l.onWrite(size)
+	}
 	// fsync the directory so the rename itself is durable across a crash.
 	if err := syncDir(dir); err != nil {
 		return fmt.Errorf("cache: fsync dir for %q: %w", key, err)
-	}
-	return nil
-}
-
-// Delete removes the object stored under key. A key that is not present is not
-// an error: the caller wanted it gone, and it is. It exists so a caller that
-// finds a cached object untrustworthy can drop it rather than leave it to be
-// served again.
-func (l *Local) Delete(_ context.Context, key string) error {
-	path, err := l.resolve(key)
-	if err != nil {
-		return err
-	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("cache: delete %q: %w", key, err)
 	}
 	return nil
 }

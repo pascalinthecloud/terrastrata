@@ -2,15 +2,18 @@ package mirror
 
 import (
 	"context"
-	"errors"
+	"encoding/json"
 	"fmt"
-	"sort"
+	"strings"
 	"sync"
+
+	"github.com/pascalinthecloud/terrastrata/internal/fetch"
+	"github.com/pascalinthecloud/terrastrata/internal/pathsafe"
 )
 
 // ErrNotFound indicates an upstream resource (provider or version) does not
 // exist. Handlers map it to an HTTP 404.
-var ErrNotFound = errors.New("mirror: not found")
+var ErrNotFound = fetch.ErrNotFound
 
 // maxPlatformConcurrency bounds parallel upstream calls when assembling an
 // archives index, so a single client request can't fan out unboundedly.
@@ -60,6 +63,10 @@ func PlatformsForVersion(versions []VersionMeta, version string) ([]PlatformMeta
 // each platform's download metadata from upstream (concurrently, bounded). Each
 // archive URL is rewritten to a terrastrata-hosted relative path so the zip is
 // served and cached by us, and the registry shasum is surfaced as a "zh:" hash.
+//
+// A platform whose metadata could not be served anyway (a malformed platform or
+// filename, which the archive endpoint refuses) is left out rather than failing
+// the version for everyone else.
 func BuildArchivesIndex(ctx context.Context, u *Upstream, c Coordinates, platforms []PlatformMeta) (ArchivesIndex, error) {
 	type result struct {
 		platform string
@@ -95,6 +102,9 @@ func BuildArchivesIndex(ctx context.Context, u *Upstream, c Coordinates, platfor
 				return
 			}
 			platform := p.OS + "_" + p.Arch
+			if pathsafe.Platform("platform", platform) != nil || pathsafe.ZipFilename("filename", meta.Filename) != nil {
+				return
+			}
 			results = append(results, result{
 				platform: platform,
 				archive: Archive{
@@ -124,11 +134,41 @@ func archiveURL(version, platform, filename string) string {
 	return fmt.Sprintf("%s/download/%s/%s", version, platform, filename)
 }
 
+// checkArchivesIndex reports whether body is an archives index terrastrata could
+// have built for c: every URL must be the relative one that leads back to our own
+// archive endpoint.
+//
+// The URL is what makes this more than a syntax check. Terraform follows an
+// absolute one anywhere and checks the download against the hash printed next to
+// it, so whoever can write an index into shared storage could otherwise point
+// clients at an archive of their own, past every verification done here.
+func checkArchivesIndex(c Coordinates, body []byte) error {
+	var idx ArchivesIndex
+	if err := json.Unmarshal(body, &idx); err != nil {
+		return fmt.Errorf("mirror: decode archives index: %w", err)
+	}
+	if len(idx.Archives) == 0 {
+		return fmt.Errorf("mirror: archives index lists no archives")
+	}
+	for platform, a := range idx.Archives {
+		filename := a.URL[strings.LastIndex(a.URL, "/")+1:]
+		if pathsafe.Platform("platform", platform) != nil ||
+			pathsafe.ZipFilename("filename", filename) != nil ||
+			a.URL != archiveURL(c.Version, platform, filename) {
+			return fmt.Errorf("mirror: archives index has a foreign url %q for %q", a.URL, platform)
+		}
+	}
+	return nil
+}
+
+// hashesFor renders a registry checksum as a "zh:" hash. Terraform compares these
+// as strings and computes lowercase hex itself. A checksum that is not a SHA-256
+// is dropped; the archive endpoint refuses such an archive.
 func hashesFor(shasum string) []string {
-	if shasum == "" {
+	if !isSHA256Hex(shasum) {
 		return nil
 	}
-	return []string{"zh:" + shasum}
+	return []string{"zh:" + strings.ToLower(shasum)}
 }
 
 // Cache key helpers. These derive deterministic, slash-delimited keys from
@@ -148,15 +188,4 @@ func ArchivesCacheKey(c Coordinates) string {
 func ZipCacheKey(c Coordinates) string {
 	return fmt.Sprintf("%s/%s/%s/%s/download/%s/%s",
 		c.Hostname, c.Namespace, c.Type, c.Version, c.Platform, c.Filename)
-}
-
-// SortedVersions returns the version strings of an index in a stable order.
-// Useful for deterministic logging and tests.
-func SortedVersions(idx VersionsIndex) []string {
-	out := make([]string, 0, len(idx.Versions))
-	for v := range idx.Versions {
-		out = append(out, v)
-	}
-	sort.Strings(out)
-	return out
 }

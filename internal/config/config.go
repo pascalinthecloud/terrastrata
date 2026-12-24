@@ -10,11 +10,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/pascalinthecloud/terrastrata/internal/pathsafe"
 )
@@ -41,6 +43,10 @@ const (
 	// become visible. Archives and zips are immutable per version and are never
 	// expired.
 	DefaultIndexTTL = 10 * time.Minute
+
+	// DefaultShutdownTimeout is how long shutdown may take. It fits inside
+	// Kubernetes' default 30s termination grace period.
+	DefaultShutdownTimeout = 25 * time.Second
 )
 
 // Config is the fully validated runtime configuration. Treat it as immutable
@@ -84,6 +90,14 @@ type Config struct {
 	// cache exceeds it, least-recently-used entries are evicted. Zero disables
 	// eviction (unbounded growth).
 	CacheMaxBytes int64
+
+	// ShutdownDelay is how long to keep serving after a termination signal before
+	// refusing new connections. A load balancer learns about the shutdown at the
+	// same moment, and keeps sending requests until it has caught up.
+	ShutdownDelay time.Duration
+	// ShutdownTimeout bounds what follows: finishing the requests in progress and
+	// the uploads to the durable cache.
+	ShutdownTimeout time.Duration
 
 	Modules ModulesConfig
 
@@ -157,11 +171,15 @@ func FromEnv() (Config, error) {
 	}
 	cfg.LogLevel = level
 
-	ttl, err := parseIndexTTL(os.Getenv("INDEX_TTL"))
-	if err != nil {
+	if cfg.IndexTTL, err = durationEnv("INDEX_TTL", DefaultIndexTTL); err != nil {
 		return Config{}, err
 	}
-	cfg.IndexTTL = ttl
+	if cfg.ShutdownDelay, err = durationEnv("SHUTDOWN_DELAY", 0); err != nil {
+		return Config{}, err
+	}
+	if cfg.ShutdownTimeout, err = durationEnv("SHUTDOWN_TIMEOUT", DefaultShutdownTimeout); err != nil {
+		return Config{}, err
+	}
 
 	cfg.PrewarmProviders = splitList(os.Getenv("PREWARM_PROVIDERS"))
 	cfg.PrewarmPlatforms = splitList(os.Getenv("PREWARM_PLATFORMS"))
@@ -218,10 +236,10 @@ func parseUpstreams(raw, mirrorHostname string) ([]UpstreamConfig, error) {
 		base := strings.TrimRight(rawURL, "/")
 		u, err := url.Parse(base)
 		if err != nil || u.Scheme == "" || u.Host == "" {
-			return nil, fmt.Errorf("config: UPSTREAM_BASE entry %q is not a valid absolute URL", entry)
+			return nil, fmt.Errorf("config: UPSTREAM_BASE entry %q is not a valid absolute URL", redactURL(entry))
 		}
 		if u.Scheme != "https" && u.Scheme != "http" {
-			return nil, fmt.Errorf("config: UPSTREAM_BASE entry %q: scheme %q must be http or https", entry, u.Scheme)
+			return nil, fmt.Errorf("config: UPSTREAM_BASE entry %q: scheme %q must be http or https", redactURL(entry), u.Scheme)
 		}
 		if hostname == "" {
 			hostname = u.Host
@@ -243,25 +261,40 @@ func parseUpstreams(raw, mirrorHostname string) ([]UpstreamConfig, error) {
 		}
 		key := strings.ToLower(up.Hostname)
 		if prev, dup := seen[key]; dup {
-			return nil, fmt.Errorf("config: hostname %q is configured for two upstreams (%s and %s)", up.Hostname, prev, up.Base)
+			return nil, fmt.Errorf("config: hostname %q is configured for two upstreams (%s and %s)", up.Hostname, prev, redactURL(up.Base))
 		}
-		seen[key] = up.Base
+		seen[key] = redactURL(up.Base)
 	}
 	return out, nil
 }
 
-// parseIndexTTL parses the INDEX_TTL duration. An empty value selects the
-// default; "0" (or any zero duration) disables expiry. Negative is rejected.
-func parseIndexTTL(s string) (time.Duration, error) {
+// redactURL hides credentials in a URL quoted in an error. It works on the raw
+// string because the errors are mostly about URLs that do not parse.
+func redactURL(raw string) string {
+	at := strings.LastIndex(raw, "@")
+	if at < 0 {
+		return raw
+	}
+	start := 0
+	if i := strings.Index(raw[:at], "://"); i >= 0 {
+		start = i + len("://")
+	}
+	return raw[:start] + "redacted" + raw[at:]
+}
+
+// durationEnv parses a Go duration from the environment. An empty value selects
+// the default, zero is allowed, and negative is rejected.
+func durationEnv(key string, fallback time.Duration) (time.Duration, error) {
+	s := os.Getenv(key)
 	if s == "" {
-		return DefaultIndexTTL, nil
+		return fallback, nil
 	}
 	d, err := time.ParseDuration(s)
 	if err != nil {
-		return 0, fmt.Errorf("config: invalid INDEX_TTL %q: %w", s, err)
+		return 0, fmt.Errorf("config: invalid %s %q: %w", key, s, err)
 	}
 	if d < 0 {
-		return 0, fmt.Errorf("config: INDEX_TTL %q must not be negative", s)
+		return 0, fmt.Errorf("config: %s %q must not be negative", key, s)
 	}
 	return d, nil
 }
@@ -276,10 +309,17 @@ func (c Config) validate() error {
 		return errors.New("config: at least one UPSTREAM_BASE entry is required")
 	}
 
+	// A header value can carry neither, so such a token would lock everyone out
+	// without a hint as to why. It is an easy mistake: "echo token | base64"
+	// encodes the newline into a Kubernetes Secret.
+	if c.AuthToken != strings.TrimSpace(c.AuthToken) || strings.ContainsFunc(c.AuthToken, unicode.IsControl) {
+		return errors.New("config: AUTH_TOKEN has leading or trailing whitespace, or contains control characters (a stray newline?)")
+	}
+
 	if c.Modules.Enabled {
 		u, err := url.Parse(c.Modules.UpstreamBase)
 		if err != nil || u.Scheme == "" || u.Host == "" {
-			return fmt.Errorf("config: MODULES_UPSTREAM_BASE %q is not a valid absolute URL", c.Modules.UpstreamBase)
+			return fmt.Errorf("config: MODULES_UPSTREAM_BASE %q is not a valid absolute URL", redactURL(c.Modules.UpstreamBase))
 		}
 		if u.Scheme != "https" && u.Scheme != "http" {
 			return fmt.Errorf("config: MODULES_UPSTREAM_BASE scheme %q must be http or https", u.Scheme)
@@ -353,7 +393,11 @@ func parseByteSize(s string) (int64, error) {
 	if val < 0 {
 		return 0, fmt.Errorf("config: CACHE_MAX_BYTES %q must not be negative", s)
 	}
-	return int64(val * float64(mult)), nil
+	bytes := val * float64(mult)
+	if math.IsNaN(bytes) || bytes >= math.MaxInt64 {
+		return 0, fmt.Errorf("config: CACHE_MAX_BYTES %q is out of range", s)
+	}
+	return int64(bytes), nil
 }
 
 // splitList parses a comma-separated environment value into a trimmed,

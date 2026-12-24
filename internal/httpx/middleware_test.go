@@ -3,11 +3,17 @@ package httpx
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestRequestIDGeneratesWhenAbsent(t *testing.T) {
@@ -179,5 +185,174 @@ func TestResponseRecorderUnwrapSupportsFlush(t *testing.T) {
 	}
 	if !under.Flushed {
 		t.Error("underlying writer was not flushed")
+	}
+}
+
+func TestRequestIDReplacesAnUnusableInboundID(t *testing.T) {
+	for _, id := range []string{strings.Repeat("a", maxRequestIDLen+1), "a b", "<script>", "a\tb", "ü"} {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.Header.Set("X-Request-Id", id)
+		rec := httptest.NewRecorder()
+		RequestID(okHandler()).ServeHTTP(rec, req)
+		if got := rec.Header().Get("X-Request-Id"); got == id || !validRequestID(got) {
+			t.Errorf("inbound %q: X-Request-Id = %q, want a generated one", id, got)
+		}
+	}
+}
+
+func TestResponseRecorderKeepsTheFirstFinalStatus(t *testing.T) {
+	rec := NewResponseRecorder(httptest.NewRecorder())
+	rec.WriteHeader(http.StatusEarlyHints)
+	if rec.Started() {
+		t.Error("an informational status counted as the start of the response")
+	}
+	rec.WriteHeader(http.StatusNotFound)
+	rec.WriteHeader(http.StatusInternalServerError)
+	if rec.Status != http.StatusNotFound || !rec.Started() {
+		t.Errorf("Status = %d, Started = %v, want 404 true", rec.Status, rec.Started())
+	}
+}
+
+// accessLog runs one request through Logging and Recovery and returns the access
+// log entry and what the client got.
+func accessLog(t *testing.T, h http.HandlerFunc, req func(url string) (*http.Response, error)) (map[string]any, error) {
+	t.Helper()
+	var (
+		mu  sync.Mutex
+		buf bytes.Buffer
+	)
+	log := slog.New(slog.NewJSONHandler(writerFunc(func(p []byte) (int, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return buf.Write(p)
+	}), &slog.HandlerOptions{Level: slog.LevelDebug}))
+	srv := httptest.NewServer(Chain(h, Logging(log, "/health"), Recovery(log)))
+	resp, err := req(srv.URL)
+	if err == nil {
+		_, err = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}
+	srv.Close() // waits for the handler, so the log is complete
+
+	mu.Lock()
+	defer mu.Unlock()
+	for dec := json.NewDecoder(&buf); ; {
+		var line map[string]any
+		if dec.Decode(&line) != nil {
+			t.Fatal("no access log line")
+		}
+		if line["msg"] == "http request" {
+			return line, err
+		}
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// A panic halfway through a download must not be papered over with an error
+// message appended to the archive: the client has to see the transfer fail.
+func TestPanicAfterTheResponseStartedCutsTheConnection(t *testing.T) {
+	for name, value := range map[string]any{"panic": "boom", "deliberate abort": http.ErrAbortHandler} {
+		t.Run(name, func(t *testing.T) {
+			line, err := accessLog(t, func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte("half an archive"))
+				_ = http.NewResponseController(w).Flush()
+				panic(value)
+			}, http.Get)
+			if err == nil {
+				t.Error("the client saw a complete response")
+			}
+			if line["aborted"] != true {
+				t.Errorf("access log = %v, want it marked aborted", line)
+			}
+		})
+	}
+}
+
+func TestLoggingKeepsProbesQuiet(t *testing.T) {
+	status := http.StatusOK
+	h := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) }
+	health := func(url string) (*http.Response, error) { return http.Get(url + "/health") }
+
+	if line, _ := accessLog(t, h, health); line["level"] != "DEBUG" {
+		t.Errorf("healthy probe logged at %v, want DEBUG", line["level"])
+	}
+	status = http.StatusInternalServerError
+	if line, _ := accessLog(t, h, health); line["level"] != "INFO" {
+		t.Errorf("failing probe logged at %v, want INFO", line["level"])
+	}
+}
+
+func TestLoggingRecordsCacheAndClient(t *testing.T) {
+	line, _ := accessLog(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-Cache", "STALE")
+	}, func(url string) (*http.Response, error) {
+		req, _ := http.NewRequest(http.MethodGet, url+"/x", nil)
+		req.Header.Set("X-Forwarded-For", "10.1.2.3")
+		req.Header.Set("User-Agent", strings.Repeat("u", 10*maxLoggedLen))
+		return http.DefaultClient.Do(req)
+	})
+	if line["cache"] != "STALE" || line["forwarded_for"] != "10.1.2.3" {
+		t.Errorf("access log = %v", line)
+	}
+	if ua, _ := line["user_agent"].(string); len(ua) > maxLoggedLen+len("…") {
+		t.Errorf("user agent logged with %d bytes", len(ua))
+	}
+}
+
+// A client that stops reading must not hold the handler forever.
+func TestStalledClientIsCutOff(t *testing.T) {
+	done := make(chan error, 1)
+	h := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		chunk := make([]byte, 1<<20)
+		for {
+			if _, err := w.Write(chunk); err != nil {
+				done <- err
+				return
+			}
+		}
+	})
+	srv := httptest.NewServer(StalledClients(100 * time.Millisecond)(h))
+	defer srv.Close()
+
+	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_, _ = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: x\r\n\r\n") // and never read
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Errorf("write error = %v, want a deadline", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("handler is still blocked on a client that stopped reading")
+	}
+}
+
+// Neither a slow handler nor a keep-alive connection's previous request may count
+// against the client.
+func TestStalledClientsToleratesSlowHandlers(t *testing.T) {
+	const limit = 100 * time.Millisecond
+	h := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(2 * limit)
+		_, _ = io.WriteString(w, "ok")
+	})
+	srv := httptest.NewServer(StalledClients(limit)(h))
+	defer srv.Close()
+	for i := range 3 {
+		resp, err := http.Get(srv.URL)
+		if err != nil {
+			t.Fatalf("request %d: %v", i, err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil || string(body) != "ok" {
+			t.Errorf("request %d = %q, %v", i, body, err)
+		}
 	}
 }

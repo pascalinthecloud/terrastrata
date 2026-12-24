@@ -3,13 +3,24 @@ package cache
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 )
+
+func newTestLocal(t *testing.T) *Local {
+	t.Helper()
+	c, err := NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocal: %v", err)
+	}
+	return c
+}
 
 func TestLocalPutGetRoundTrip(t *testing.T) {
 	c, err := NewLocal(t.TempDir())
@@ -156,37 +167,32 @@ func TestLocalRejectsPathTraversal(t *testing.T) {
 	}
 }
 
-func TestLocalDelete(t *testing.T) {
-	root := t.TempDir()
-	c, err := NewLocal(root)
-	if err != nil {
-		t.Fatalf("NewLocal: %v", err)
-	}
+// A key naming a directory opens without error on Unix and only fails on read,
+// by which point the response headers are gone.
+func TestLocalGetOnADirectoryIsAMiss(t *testing.T) {
+	c := newTestLocal(t)
 	ctx := context.Background()
-	if err := c.Put(ctx, "ns/type/file.zip", strings.NewReader("payload")); err != nil {
+	if err := c.Put(ctx, "ns/type/3.0.0/file.zip", bytes.NewReader([]byte("x"))); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
-	if err := c.Delete(ctx, "ns/type/file.zip"); err != nil {
-		t.Fatalf("Delete: %v", err)
+	if _, hit, err := c.Get(ctx, "ns/type/3.0.0"); hit || err != nil {
+		t.Errorf("Get(directory) = hit %v, err %v; want a plain miss", hit, err)
 	}
-	if _, hit, err := c.Get(ctx, "ns/type/file.zip"); err != nil || hit {
-		t.Errorf("after Delete: hit %v, err %v; want a miss", hit, err)
-	}
-	// Deleting what is not there is what the caller asked for either way.
-	if err := c.Delete(ctx, "ns/type/file.zip"); err != nil {
-		t.Errorf("second Delete: %v, want nil", err)
-	}
+}
 
-	// A traversal key is anchored into the root like every other operation, so
-	// Delete cannot reach a file outside it.
-	outside := filepath.Join(filepath.Dir(root), "outside.txt")
-	if err := os.WriteFile(outside, []byte("keep me"), 0o600); err != nil {
-		t.Fatalf("WriteFile: %v", err)
+// A source that fails partway must leave nothing behind, neither under the key
+// nor as a temp file. Layered relies on this to keep unverified objects out.
+func TestLocalPutDiscardsAFailedSource(t *testing.T) {
+	c := newTestLocal(t)
+	ctx := context.Background()
+	src := io.MultiReader(strings.NewReader("partial"), iotest.ErrReader(errors.New("reset")))
+	if err := c.Put(ctx, "ns/type/file.zip", src); err == nil {
+		t.Fatal("Put succeeded with a failing source")
 	}
-	if err := c.Delete(ctx, "../outside.txt"); err != nil {
-		t.Fatalf("Delete with a traversal key: %v", err)
+	if _, hit, _ := c.Get(ctx, "ns/type/file.zip"); hit {
+		t.Error("a partial object is visible")
 	}
-	if _, err := os.Stat(outside); err != nil {
-		t.Errorf("Delete escaped the cache root and removed %s: %v", outside, err)
+	if n := countFiles(t, c.root); n != 0 {
+		t.Errorf("%d files left behind", n)
 	}
 }
