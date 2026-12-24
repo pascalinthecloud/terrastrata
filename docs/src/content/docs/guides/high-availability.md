@@ -41,6 +41,23 @@ time with an explanation. The chart refuses to generate a Deployment that would
 wedge on its second replica. Your options are S3-backed mode, or a
 `ReadWriteMany` storage class via `persistence.accessMode`.
 
+## Rolling updates and node drains
+
+A pod that gets `SIGTERM` keeps serving for `shutdown.delaySeconds` (5 by default
+here) while load balancers take it out of rotation, then stops accepting
+connections and has `shutdown.timeoutSeconds` (50) to finish running downloads and
+pending S3 uploads. The second half matters in this mode: the local cache dies with
+the pod, so an upload that is dropped is a provider the next pod has to fetch from
+upstream again. If time runs out, the log says how many uploads were abandoned and
+the process exits with status 1.
+
+## When the registry is down
+
+Every replica remembers for 30 seconds that a registry just failed and serves
+cached version lists right away in the meantime, so an outage does not add a
+timeout to every `terraform init`. A fresh replica with an empty disk does the same
+from what it finds in S3.
+
 ## What HA costs you
 
 Request coalescing is per-process, so a cold object is fetched **once per

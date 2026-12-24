@@ -72,4 +72,5 @@ be served as a `HIT`.
 Provider zips are verified before they are cached, which needs somewhere to put
 the bytes while the SHA-256 is computed: `CACHE_DIR/.staging`. The evictor skips
 that directory and any in-progress `.tmp-*` file, so a sweep never deletes a
-download in flight.
+download in flight. Files a crash left behind in either form are removed once
+nothing has written to them for an hour.

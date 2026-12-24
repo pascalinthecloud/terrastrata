@@ -63,8 +63,12 @@ Cache lookup order: **local PVC → S3 (if enabled) → upstream registry**
 ├── cmd/terrastrata/main.go  # Entrypoint: wiring, hardened server, graceful shutdown
 ├── internal/
 │   ├── config/              # Env-driven Config + validation
-│   ├── cache/               # Two-layer cache: local FS, S3, Layered composition
-│   ├── mirror/              # Provider protocol: paths, upstream client, translation, handler
+│   ├── cache/               # Two-layer cache: local FS, S3, Layered, verification, evictor
+│   ├── pullthrough/         # Look up / fetch once / store / serve; shared by both protocols
+│   ├── fetch/               # Upstream HTTP client (https-only, bounded, retried, measured)
+│   ├── flight/              # Request coalescing that turns panics into errors
+│   ├── iox/                 # Stream helpers: size caps, stall detection
+│   ├── mirror/              # Provider protocol: paths, translation, archive verification
 │   ├── modules/             # Optional module registry protocol (opt-in, MODULES_ENABLED)
 │   ├── pathsafe/            # Traversal-proof path-component validation (shared)
 │   ├── freshness/           # Cached-document TTL envelope (shared)
@@ -109,6 +113,8 @@ set without credentials).
 | `S3_SECRET_KEY` | _(empty)_ | S3 credentials |
 | `AUTH_TOKEN` | _(empty)_ | Optional bearer token on mirror endpoints; empty = auth disabled |
 | `LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
+| `SHUTDOWN_DELAY` | `0` | Keep serving this long after SIGTERM, for load balancers to catch up |
+| `SHUTDOWN_TIMEOUT` | `25s` | Then finish connections and pending S3 uploads within this |
 | `INDEX_TTL` | `10m` | Versions-index freshness window (Go duration); `0` disables expiry |
 | `PREWARM_PROVIDERS` | _(empty)_ | Comma-separated `[host/]ns/type[@version]` to warm at startup; empty disables |
 | `PREWARM_PLATFORMS` | `linux_amd64` | Comma-separated `os_arch` for warming zips of `@version` entries |
@@ -118,22 +124,49 @@ set without credentials).
 ### `internal/cache`
 - `Cache` interface: `Get(ctx, key) (io.ReadCloser, bool, error)` and `Put(ctx, key, io.Reader)` (streaming).
 - `Local` — atomic filesystem store (temp-file + fsync + rename); contains all keys within the cache root. Touches mtime on read so it tracks last access.
-- `S3` — AWS SDK v2 backend; path-style addressing for custom endpoints (MinIO/OVH).
-- `Layered` — composes local → S3: `Get` warms the local layer on an S3 hit; `Put`
-  writes local synchronously and S3 asynchronously. A nil durable layer is handled
-  transparently (local-only mode). With `WithDurableVerifier`, an object warmed
-  from S3 is checked before it is served (`internal/mirror/integrity.go` supplies
-  the provider-archive verifier: registry digest first, cached `zh:` digest as the
-  offline fallback, pass when neither is available). A rejection deletes the local
-  copy and is reported as a **miss**, so the handler refetches upstream and heals
-  both layers; `cache_integrity_failures_total` records it.
-- `Evictor` — when `CACHE_MAX_BYTES > 0`, a background sweeper (5m) deletes
-  least-recently-used files (by mtime) down to ~90% of the budget; skips the
-  staging dir and in-progress temp files.
+- `S3` — AWS SDK v2 backend; path-style addressing for custom endpoints (MinIO/OVH). Bounded by time to first byte (10s) and stalls (30s).
+- `Layered` — composes local → S3: `Get` warms the local layer on an S3 hit
+  (coalesced, so concurrent misses share one download); `Put` writes local
+  synchronously and S3 asynchronously, at most 4 at a time. `Drain` waits for those
+  on shutdown. A nil durable layer is handled transparently (local-only mode).
+- `verify.go` — with `WithDurableVerifier`, an object from S3 is checked *while* it
+  streams, and `io.EOF` is withheld until there is a verdict. `Local.Put` only
+  commits what reached EOF, so a rejected object **never becomes visible**, not
+  even briefly. Rejection is reported as a **miss**: the handler refetches upstream
+  and heals both layers; `cache_integrity_failures_total` records it.
+  `internal/mirror/integrity.go` supplies the verifier. Archives: registry digest
+  first, cached `zh:` digest as the offline fallback, pass (and count as
+  unverified) when neither is available. Archives indexes: every URL must be one of
+  our own relative ones.
+- `Evictor` — sweeps every 5m, and as soon as writes cross `CACHE_MAX_BYTES`:
+  deletes least-recently-used files (by mtime) down to ~90% of the budget, and temp
+  or staging files orphaned for an hour. Runs without a budget too, to clean up and
+  to report the size.
+
+### `internal/pullthrough`, `internal/fetch`, `internal/flight`, `internal/iox`
+The machinery both protocols share. Protocol packages say *what* to fetch and how
+to translate it; these decide *how*.
+
+- `pullthrough.Store` — `Revalidate` (TTL documents, serve-stale), `Document`
+  (immutable ones), `ServeBlob` (archives, staged on disk). The cache is
+  best-effort throughout: a full disk or a dead bucket degrades to proxying.
+  Revalidation waits 5s for upstream before serving stale (the fetch goes on in the
+  background), and not at all while `fetch` reports the registry as degraded.
+  A cached file that breaks off mid-response aborts the connection; it must never
+  look like a complete 200. `X-Cache` is set here.
+- `fetch.Client` — the **only** way out to an upstream. https on every redirect hop
+  (unless the configured base is http), a deadline for documents, a stall timeout
+  for archives, size caps, two retries for quick failures, per-operation metrics.
+  Fetches are detached from the client that triggered them, so these bounds are the
+  only thing that ends them. `Redact` before logging any URL.
+- `flight.Group` — singleflight whose panics come back as errors; with plain
+  singleflight a panic is re-raised in a goroutine no middleware covers and kills
+  the process.
 
 ### `internal/mirror`
 - `paths.go` — strict validation of every request coordinate (traversal-proof); the cache's first line of defense. The handler additionally rejects (404) any `{hostname}` that is not the configured mirror hostname, so foreign hostnames can never alias upstream content under a different cache key.
-- `upstream.go` — registry-protocol client (`/v1/providers/...`) with transport-level timeouts and bounded response bodies. Download URLs must be https unless `UPSTREAM_BASE` itself is http (dev/MinIO).
+  Hostname, namespace and type are lowercased, so one provider has one cache key and one metric label.
+- `upstream.go` — registry-protocol calls (`/v1/providers/...`) on top of `fetch.Client`. A 200 without versions is an error, so it cannot replace a good cached index.
 - `protocol.go` — translation from registry responses to mirror responses, concurrent (bounded) archives assembly, cache-key helpers.
 - `handler.go` — `http.Handler` over a `ServeMux`. Holds `upstreams map[string]*Upstream`
   keyed by lowercased hostname, so one instance mirrors several registries over a
@@ -146,7 +179,7 @@ set without credentials).
   - `GET /:hostname/:namespace/:type/:version/download/:platform/:filename` — provider zip
   - Sets `X-Cache: HIT|MISS|STALE`; verifies the registry SHA-256 before caching a zip; treats the cache as best-effort (never a hard dependency).
   - Versions index is revalidated on `INDEX_TTL`; on upstream failure during revalidation it serves the last-known-good copy stale (`internal/freshness` holds the envelope helpers).
-  - Concurrent cold requests for the same coordinate are coalesced (`golang.org/x/sync/singleflight`): one request fetches from upstream and populates the cache while the rest wait and then serve it, collapsing a thundering herd (e.g. a fleet of CI agents starting at once) into a single upstream fetch. The in-flight fetch runs under a detached context so one client hanging up never aborts the work the others are waiting on.
+  - Concurrent cold requests for the same coordinate are coalesced (`internal/flight`): one request fetches from upstream and populates the cache while the rest wait and then serve it, collapsing a thundering herd (e.g. a fleet of CI agents starting at once) into a single upstream fetch. The in-flight fetch runs under a detached context so one client hanging up never aborts the work the others are waiting on.
 
 ### `internal/modules`
 Optional (`MODULES_ENABLED`) module **registry** — not a mirror: Terraform has no
@@ -168,12 +201,16 @@ a provider *mirror*, not a provider registry).
   glob for registry modules** — it records the literal `*` path and fails.
 - Anything else (non-GitHub `git::`, `ssh://`, `s3::`, unknown archive type) is
   passed through verbatim with `X-Cache: BYPASS` rather than failing the request.
+- A cached source URL that no longer works (private registries sign them) is
+  resolved again once before the request fails.
 - **No checksums exist** in this protocol, so archives get only an https-only
-  fetch and a 512 MiB cap — weaker than the provider path's SHA-256 verification.
+  fetch, the gzip checksum, and caps on packed size (512 MiB), unpacked size
+  (1 GiB) and entries (100k) — weaker than the provider path's SHA-256 verification.
   Because nothing downstream can catch a tampered archive, `repack.go` validates
   both entry names *and* link targets: symlinks/hardlinks resolving outside the
   tree (or absolute) fail the repack, and a hard link's root-relative target is
-  stripped of the wrapper directory alongside the names.
+  stripped of the wrapper directory alongside the names. No entry may sit beneath a
+  symlink: the checks are lexical, and a chain of links would walk around them.
 
 Routing constraint: the module and provider route patterns overlap with neither
 more specific (`/v1/modules/{ns}/{name}/{sys}/{v}/download` vs
@@ -194,14 +231,13 @@ backgrounded; never blocks startup or `/health`, and cancels on shutdown.
 
 ### `internal/httpx` and `internal/observ`
 Cross-cutting HTTP middleware (request-id, structured access logging, panic
-recovery, optional constant-time bearer auth) and observability (JSON `slog`
-logger + private Prometheus registry on `/metrics`). Metrics: `cache_lookups_total`,
-`http_requests_total`, `http_request_duration_seconds`, `versions_index_total`
-(labelled by upstream hostname + freshness outcome: fresh/revalidated/coalesced/stale/error), `module_downloads_total`
-(cached/bypass/error), `prewarm_total`,
-`cache_size_bytes` + `cache_evictions_total`, plus Go/process
-collectors. `/health` and `/metrics` are
-unauthenticated; mirror routes sit behind optional auth.
+recovery, stalled-client cut-off, optional constant-time bearer auth) and
+observability (JSON `slog` logger + private Prometheus registry on `/metrics`). The
+logger takes `request_id` from the context, so **log with the `...Context`
+variants** wherever a request is involved. The metrics are listed in
+`docs/src/content/docs/reference/metrics.md`; a test fails when that page, the
+dashboard or the chart's alerts drift from what is exported. `/health` and
+`/metrics` are unauthenticated; mirror routes sit behind optional auth.
 
 ---
 
@@ -289,6 +325,8 @@ are stored as raw bytes (immutable per version).
 - **PVC size** — 20Gi default. `hashicorp/azurerm` alone can grow to 30–50 GB if all versions are cached; cap with `CACHE_MAX_BYTES`.
 - **TLS** — terrastrata serves plain HTTP internally. Terminate TLS at Ingress/Gateway.
 - **S3 credentials** — stored in a Kubernetes `Secret` (`tf-mirror-s3`).
+- **Shutdown** — the chart derives `terminationGracePeriodSeconds` from `shutdown.delaySeconds` (5 with rolling updates, 0 with `Recreate`) + `shutdown.timeoutSeconds` + 5. In S3 mode the drain is what gets pending uploads into the bucket before the `emptyDir` is gone.
+- **Opt-in hardening** — `networkPolicy.enabled` (refuses to render without peers) and `prometheusRule.enabled` (alerts, matched on ServiceMonitor labels).
 
 ### Agent `.terraformrc`
 ```hcl

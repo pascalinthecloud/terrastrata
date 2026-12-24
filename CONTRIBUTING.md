@@ -36,8 +36,16 @@ curl -s localhost:8080/registry.terraform.io/hashicorp/null/index.json
 ```
 cmd/terrastrata     Application entrypoint and server wiring
 internal/config     Environment-driven configuration + validation
-internal/cache      Two-layer pull-through cache (local FS + optional S3)
-internal/mirror     Network mirror protocol: paths, upstream, translation, HTTP
+internal/cache      Two-layer cache (local FS + optional S3), verification, eviction
+internal/pullthrough  Serving from cache, fetching what is missing; used by both protocols
+internal/fetch      Upstream HTTP client: https only, bounded, retried, measured
+internal/flight     Request coalescing that survives panics
+internal/iox        Stream helpers: size caps, stall detection
+internal/mirror     Network mirror protocol: paths, translation, archive verification
+internal/modules    Module registry protocol (opt-in): discovery, repacking, signed URLs
+internal/pathsafe   Validation of path components
+internal/freshness  TTL envelope for cached documents
+internal/prewarm    Startup cache seeding
 internal/httpx      Middleware (request-id, logging, recovery, bearer auth)
 internal/observ     Structured logging and Prometheus metrics
 deploy/             Kubernetes manifests and Helm chart
@@ -68,7 +76,10 @@ rather than the site. Pushes to `main` that touch `docs/` deploy it.
 - **Tests** accompany behavioral changes. Prefer `httptest` over network calls;
   table-driven tests where natural.
 - **Security:** any path segment that becomes a cache key or upstream URL must go
-  through the validators in `internal/mirror/paths.go`.
+  through the validators in `internal/pathsafe`. Anything fetched from upstream
+  goes through `internal/fetch`.
+- **Metrics:** a new series needs an entry in the metrics reference; a test
+  compares the two, and checks the names used by the dashboard and the alerts.
 - **Formatting:** `gofmt`/`goimports` clean; `make lint` must pass.
 - **Commits:** imperative mood, conventional-commit prefixes (`feat:`, `fix:`,
   `docs:`, …) are appreciated but not mandatory.
