@@ -90,6 +90,9 @@ SHA rather than a mutable tag.
   tells Terraform where to download from and which hashes to expect, so a rewritten
   one could send clients to somebody else's server. One that names any other
   location is rejected and refetched like a bad archive.
+- **Version lists read back from S3 are not checked.** Nothing published vouches for
+  them. Whoever can write to the bucket can hide versions until `INDEX_TTL` has
+  passed, but cannot slip in an archive this way.
 - **Requested filenames** must match what the registry publishes, so a client
   cannot cause an archive to be cached under a name of its choosing.
 - **Module archives** cannot be checksum-verified — the protocol publishes none —

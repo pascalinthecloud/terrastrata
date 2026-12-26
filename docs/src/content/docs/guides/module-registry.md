@@ -120,7 +120,7 @@ catches damage but not tampering.
 What terrastrata does check is the archive's *shape*. While stripping the wrapper
 directory it rejects any entry whose name escapes the root, any absolute or
 escaping symlink target, any entry placed beneath a symlink, any hard link pointing
-outside the archive, and device nodes and FIFOs. A malicious module cannot use
+outside the archive or to a symlink, and device nodes and FIFOs. A malicious module cannot use
 terrastrata to hand your agents a tarball that writes outside its own directory. An
 archive may be up to 512 MiB packed, 1 GiB unpacked, and 100,000 entries.
 

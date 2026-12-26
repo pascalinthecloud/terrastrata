@@ -55,7 +55,9 @@ the process exits with status 1.
 
 Every replica remembers for 30 seconds that a registry just failed and serves
 cached version lists right away in the meantime, so an outage does not add a
-timeout to every `terraform init`. A fresh replica with an empty disk does the same
+timeout to every `terraform init`. Each list served that way is refreshed in the
+background, at most every 30 seconds, so a registry that fails for one provider only
+does not hold back the others. A fresh replica with an empty disk does the same
 from what it finds in S3.
 
 ## What HA costs you

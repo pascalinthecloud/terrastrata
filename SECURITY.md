@@ -34,10 +34,13 @@ Terraform registry.
   when they come back from S3. **Module archives are not**: their protocol
   publishes no checksums, so they rest on TLS to the registry and to GitHub, and
   on whoever can write to the bucket.
-- **Shared storage is not trusted.** What S3 returns is checked before it reaches
-  the local cache or a client. If the registry is unreachable *and* the cache
-  holds no digest, an archive is served unverified, and counted. Restrict who can
-  write to the bucket.
+- **Shared storage is not trusted with provider archives.** Archives and archives
+  indexes from S3 are checked before they reach the local cache or a client. If the
+  registry is unreachable *and* the cache holds no digest, an archive is served
+  unverified, and counted. **Version lists, of providers and modules, are not
+  checked**: nothing published vouches for them. Whoever can write to the bucket
+  can hide versions until `INDEX_TTL` has passed (for good with `INDEX_TTL=0`), and
+  no metric or alert reports it. Restrict who can write to the bucket.
 - **Upstream TLS.** Upstream requests use TLS verification, on every redirect hop,
   and are bounded in time and size.
 - **Credentials** (`AUTH_TOKEN`, S3 keys, credentials in `UPSTREAM_BASE`) are kept

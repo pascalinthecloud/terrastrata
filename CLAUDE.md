@@ -127,7 +127,8 @@ set without credentials).
 - `S3` — AWS SDK v2 backend; path-style addressing for custom endpoints (MinIO/OVH). Bounded by time to first byte (10s) and stalls (30s).
 - `Layered` — composes local → S3: `Get` warms the local layer on an S3 hit
   (coalesced, so concurrent misses share one download); `Put` writes local
-  synchronously and S3 asynchronously, at most 4 at a time. `Drain` waits for those
+  synchronously and S3 asynchronously, at most 4 at a time, from a file opened up
+  front so that eviction cannot get there first. `Drain` waits for those
   on shutdown. A nil durable layer is handled transparently (local-only mode).
 - `verify.go` — with `WithDurableVerifier`, an object from S3 is checked *while* it
   streams, and `io.EOF` is withheld until there is a verdict. `Local.Put` only
@@ -135,7 +136,8 @@ set without credentials).
   even briefly. Rejection is reported as a **miss**: the handler refetches upstream
   and heals both layers; `cache_integrity_failures_total` records it.
   `internal/mirror/integrity.go` supplies the verifier. Archives: registry digest
-  first, cached `zh:` digest as the offline fallback, pass (and count as
+  first (even while it counts as degraded), cached `zh:` digest as the offline
+  fallback, pass (and count as
   unverified) when neither is available. Archives indexes: every URL must be one of
   our own relative ones.
 - `Evictor` — sweeps every 5m, and as soon as writes cross `CACHE_MAX_BYTES`:
@@ -151,7 +153,9 @@ to translate it; these decide *how*.
   (immutable ones), `ServeBlob` (archives, staged on disk). The cache is
   best-effort throughout: a full disk or a dead bucket degrades to proxying.
   Revalidation waits 5s for upstream before serving stale (the fetch goes on in the
-  background), and not at all while `fetch` reports the registry as degraded.
+  background), and not at all while `fetch` reports the registry as degraded. That
+  state covers the whole registry but can stem from one broken document, so stale
+  copies served because of it are refreshed in the background, each at most every 30s.
   A cached file that breaks off mid-response aborts the connection; it must never
   look like a complete 200. `X-Cache` is set here.
 - `fetch.Client` — the **only** way out to an upstream. https on every redirect hop
@@ -166,7 +170,7 @@ to translate it; these decide *how*.
 ### `internal/mirror`
 - `paths.go` — strict validation of every request coordinate (traversal-proof); the cache's first line of defense. The handler additionally rejects (404) any `{hostname}` that is not the configured mirror hostname, so foreign hostnames can never alias upstream content under a different cache key.
   Hostname, namespace and type are lowercased, so one provider has one cache key and one metric label.
-- `upstream.go` — registry-protocol calls (`/v1/providers/...`) on top of `fetch.Client`. A 200 without versions is an error, so it cannot replace a good cached index.
+- `upstream.go` — registry-protocol calls (`/v1/providers/...`) on top of `fetch.Client`. A 200 without versions is an error, so it cannot replace a good cached index; so is package metadata without a filename.
 - `protocol.go` — translation from registry responses to mirror responses, concurrent (bounded) archives assembly, cache-key helpers.
 - `handler.go` — `http.Handler` over a `ServeMux`. Holds `upstreams map[string]*Upstream`
   keyed by lowercased hostname, so one instance mirrors several registries over a
@@ -210,7 +214,8 @@ a provider *mirror*, not a provider registry).
   both entry names *and* link targets: symlinks/hardlinks resolving outside the
   tree (or absolute) fail the repack, and a hard link's root-relative target is
   stripped of the wrapper directory alongside the names. No entry may sit beneath a
-  symlink: the checks are lexical, and a chain of links would walk around them.
+  symlink, and no hard link may lead to one: the checks are lexical, and a chain of
+  links would walk around them.
 
 Routing constraint: the module and provider route patterns overlap with neither
 more specific (`/v1/modules/{ns}/{name}/{sys}/{v}/download` vs

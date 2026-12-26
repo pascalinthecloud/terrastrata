@@ -38,16 +38,18 @@ A review of the whole code base for security, reliability and observability.
   checked, not where it redirected to. For module archives, which have no
   checksums, that left nothing to detect a manipulated download.
 - **Module archives: symlink chains can no longer escape.** Each link of a chain
-  looked harmless by itself; together they led out of the module directory. Device
-  nodes, FIFOs and setuid bits are refused or dropped.
+  looked harmless by itself; together they led out of the module directory. Hard
+  links to a symlink, device nodes and FIFOs are refused, setuid bits dropped.
 - **Module archives: the unpacked size is capped** at 1 GiB and 100,000 entries. A
   small archive could expand without limit.
 - Hostname, namespace and type are matched regardless of case, as Terraform does.
   Every spelling used to get its own cache entries and metric series, which let a
   client multiply both.
 - Credentials in `UPSTREAM_BASE` and signed download URLs no longer appear in logs
-  or errors, and go to the configured registry only.
-- Inbound `X-Request-Id` values, header sizes and metadata documents are bounded.
+  or errors. The credentials go to the configured registry only, not to a subdomain
+  or another port it redirects to.
+- Inbound `X-Request-Id` values, header sizes, logged request paths and metadata
+  documents are bounded.
 
 ### Fixed
 
@@ -58,11 +60,13 @@ A review of the whole code base for security, reliability and observability.
   response had started.
 - **An outage no longer adds a minute to every request.** A cached version list is
   served after 5 seconds without an answer, and right away for 30 seconds after a
-  failure.
+  failure, while it is refreshed in the background.
 - **Pending S3 uploads are finished on shutdown** instead of dropped, no more than
-  four run at a time, and S3 requests time out.
+  four run at a time, and S3 requests time out. A file evicted while its upload is
+  waiting is still uploaded.
 - An empty reply from the registry (a `200` without any versions) no longer
-  replaces the last good version list.
+  replaces the last good version list. Package metadata without a filename no longer
+  removes a platform from a version for good.
 - A cached file that cannot be read to its end breaks off the response. It used to
   look complete to the client.
 - Requests for the same file that is missing locally share one download from S3.
@@ -71,7 +75,8 @@ A review of the whole code base for security, reliability and observability.
 - A module whose source URL has expired is resolved again instead of failing until
   someone clears the cache.
 - A private module registry that fails to answer service discovery leads to a 502
-  and a retry after 15 seconds, no longer to a 404 for modules that exist.
+  and a retry after 15 seconds, no longer to a 404 for modules that exist. One that
+  refuses discovery is taken to use the default path.
 - Modules that cannot be cached are reported as `X-Cache: BYPASS`, as documented.
 - Eviction works on volumes with a directory it may not read (`lost+found`), starts
   as soon as the budget is crossed rather than up to 5 minutes later, and temp
