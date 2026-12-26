@@ -586,3 +586,30 @@ func TestDrainWithNothingPending(t *testing.T) {
 		t.Errorf("Drain = %v", err)
 	}
 }
+
+// The evictor deletes the oldest files first, which are the ones that have been
+// waiting longest for an upload slot.
+func TestQueuedUploadSurvivesEviction(t *testing.T) {
+	durable := &gatedPutCache{memCache: newMemCache(), release: make(chan struct{})}
+	local := newTestLocal(t)
+	l := NewLayered(local, durable, discardLogger())
+	const n = 2 * maxUploads
+	for i := range n {
+		put(t, l, fmt.Sprintf("k%d", i), "v")
+	}
+	NewEvictor(local.root, 1, nil, discardLogger()).sweep()
+	if _, hit, _ := local.Get(context.Background(), "k0"); hit {
+		t.Fatal("nothing was evicted")
+	}
+	close(durable.release)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := l.Drain(ctx); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+	for i := range n {
+		if key := fmt.Sprintf("k%d", i); !durable.has(key) {
+			t.Errorf("%s was evicted before it was uploaded", key)
+		}
+	}
+}

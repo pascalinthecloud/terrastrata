@@ -223,15 +223,30 @@ func (l *Layered) Put(ctx context.Context, key string, r io.Reader) error {
 	if l.durable == nil {
 		return nil
 	}
+	// Opened now rather than when an upload slot is free: the evictor may delete
+	// the file while it is queued, and an open file can still be read. Its space
+	// is only given back once the upload is done.
+	src, hit, err := l.local.Get(ctx, key)
+	if err == nil && !hit {
+		err = errors.New("no local copy")
+	}
+	if err != nil {
+		err = fmt.Errorf("cache: read back for upload: %w", err)
+	}
 	l.track(+1)
 	// Detached from ctx except for its values (the request ID in the logs): the
 	// upload outlives the request that caused it.
-	go l.upload(context.WithoutCancel(ctx), key)
+	go l.upload(context.WithoutCancel(ctx), key, src, err)
 	return nil
 }
 
-func (l *Layered) upload(ctx context.Context, key string) {
+// upload stores src, the local copy of key, in the durable layer and closes it.
+// openErr is the reason there is none.
+func (l *Layered) upload(ctx context.Context, key string, src io.ReadCloser, openErr error) {
 	defer l.track(-1)
+	if openErr == nil {
+		defer func() { _ = src.Close() }()
+	}
 	l.uploadSlots <- struct{}{}
 	defer func() { <-l.uploadSlots }()
 
@@ -239,7 +254,13 @@ func (l *Layered) upload(ctx context.Context, key string) {
 	defer cancel()
 	defer context.AfterFunc(l.uploadCtx, cancel)()
 
-	err := l.uploadLocalCopy(ctx, key)
+	err := openErr
+	if err == nil {
+		err = l.uploadCtx.Err() // out of time before its turn came
+	}
+	if err == nil {
+		err = l.put(ctx, l.durable, LayerDurable, key, src)
+	}
 	if err != nil {
 		l.log.ErrorContext(ctx, "durable cache put failed", "key", key, "err", err)
 	} else {
@@ -248,21 +269,6 @@ func (l *Layered) upload(ctx context.Context, key string) {
 	if l.onDurablePut != nil {
 		l.onDurablePut(key, err)
 	}
-}
-
-func (l *Layered) uploadLocalCopy(ctx context.Context, key string) error {
-	if err := l.uploadCtx.Err(); err != nil {
-		return fmt.Errorf("cache: shutting down: %w", err)
-	}
-	rc, hit, err := l.local.Get(ctx, key)
-	if err != nil {
-		return fmt.Errorf("cache: local read-back: %w", err)
-	}
-	if !hit {
-		return errors.New("cache: local copy gone before upload")
-	}
-	defer func() { _ = rc.Close() }()
-	return l.put(ctx, l.durable, LayerDurable, key, rc)
 }
 
 // track adjusts the number of outstanding uploads.
