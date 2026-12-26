@@ -419,12 +419,12 @@ func TestDurableVerifierRejectsAForeignArchivesIndex(t *testing.T) {
 	}
 }
 
-// A registry that accepts connections and then says nothing must not hold up an
-// archive that is sitting in the cache.
-func TestDurableVerifierSkipsADegradedRegistry(t *testing.T) {
-	zip := []byte("PK\x03\x04 a provider zip")
+// One failed request is enough to mark a registry degraded. That must not be the
+// moment in which an archive and index forged together pass.
+func TestDurableVerifierAsksADegradedRegistry(t *testing.T) {
+	forged := []byte("PK\x03\x04 malicious payload")
 	index := newMapCache()
-	index.set(testIndexKey, archivesIndexFor(t, digestOf(zip)))
+	index.set(testIndexKey, archivesIndexFor(t, digestOf(forged)))
 
 	reg := newFakeRegistry(t)
 	u := NewUpstream(reg.server.URL, "terrastrata-test", 5*time.Second)
@@ -432,10 +432,7 @@ func TestDurableVerifierSkipsADegradedRegistry(t *testing.T) {
 	verify := DurableVerifier(VerifierOptions{
 		Index: index, Upstreams: SingleUpstream("registry.terraform.io", u), Logger: discardLogger(),
 	})
-	if err := verify(context.Background(), testZipKey, bytes.NewReader(zip)); err != nil {
-		t.Errorf("verify = %v, want nil via the cached index", err)
-	}
-	if n := reg.hits.Load(); n != 0 {
-		t.Errorf("a degraded registry was asked %d times, want 0", n)
+	if err := verify(context.Background(), testZipKey, bytes.NewReader(forged)); err == nil {
+		t.Error("a forged archive passed because the registry counted as degraded")
 	}
 }

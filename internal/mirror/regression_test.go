@@ -8,8 +8,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -241,5 +243,62 @@ func TestRejectedArchiveLeavesNothingBehind(t *testing.T) {
 	}
 	if left, _ := filepath.Glob(filepath.Join(staging, "*")); len(left) != 0 {
 		t.Errorf("staging holds %v, want nothing", left)
+	}
+}
+
+// An archives index is cached for good, so a platform must not go missing from it
+// because of an answer that was no package metadata at all.
+func TestArchivesIndexIsNotBuiltFromABrokenAnswer(t *testing.T) {
+	const notice = `{"message":"maintenance"}`
+	for name, broken := range map[string][]string{
+		"one platform":  {"arm64"},
+		"all platforms": {"amd64", "arm64"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var recovered atomic.Bool
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /v1/providers/acme/thing/versions", func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, `{"versions":[{"version":"1.0.0","platforms":[
+					{"os":"linux","arch":"amd64"},{"os":"linux","arch":"arm64"}]}]}`)
+			})
+			mux.HandleFunc("GET /v1/providers/acme/thing/1.0.0/download/linux/{arch}", func(w http.ResponseWriter, r *http.Request) {
+				if !recovered.Load() && slices.Contains(broken, r.PathValue("arch")) {
+					_, _ = io.WriteString(w, notice)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(DownloadMeta{Filename: "thing.zip", Shasum: digestOf([]byte("zip"))})
+			})
+			up := httptest.NewServer(mux)
+			defer up.Close()
+			h, _, _ := newDirHandler(t, up.URL, 0)
+
+			const path = "/registry.terraform.io/acme/thing/1.0.0.json"
+			if rec := get(h, path); rec.Code != http.StatusBadGateway {
+				t.Errorf("during maintenance: got %d %s, want 502", rec.Code, rec.Body)
+			}
+			recovered.Store(true)
+			rec := get(h, path)
+			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "linux_amd64") ||
+				!strings.Contains(rec.Body.String(), "linux_arm64") {
+				t.Errorf("afterwards: got %d %s, want both platforms", rec.Code, rec.Body)
+			}
+		})
+	}
+}
+
+// Metadata that names only unusable packages leaves nothing to serve, and nothing
+// worth caching.
+func TestArchivesIndexIsNeverEmpty(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/versions") {
+			_, _ = io.WriteString(w, `{"versions":[{"version":"1.0.0","platforms":[{"os":"linux","arch":"amd64"}]}]}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"filename":"../thing.zip"}`)
+	}))
+	defer up.Close()
+	h, _, _ := newDirHandler(t, up.URL, 0)
+	if rec := get(h, "/registry.terraform.io/acme/thing/1.0.0.json"); rec.Code != http.StatusBadGateway {
+		t.Errorf("got %d %s, want 502", rec.Code, rec.Body)
 	}
 }

@@ -49,8 +49,8 @@ type CacheReader interface {
 // few kilobytes.
 const maxIndexBytes = 8 << 20
 
-// digestLookupTimeout bounds step 1. A client is waiting, and the fallback is
-// nearly as good, so an unresponsive registry must not hold up a cached archive.
+// digestLookupTimeout bounds step 1. A client is waiting, so an
+// unresponsive registry must not hold up a cached archive for longer.
 const digestLookupTimeout = 5 * time.Second
 
 // VerifierOptions configures DurableVerifier.
@@ -167,9 +167,13 @@ func expectedZipDigest(ctx context.Context, index CacheReader, upstreams map[str
 // upstreamZipDigest asks the registry what c's archive should hash to. Any
 // failure — no client for the hostname, network down, a filename that no longer
 // matches — means "no answer", not an error: the caller falls back.
+//
+// The registry is asked even while it counts as degraded. That state can come from
+// a single failed request, and the fallback is a digest from the very storage under
+// suspicion; digestLookupTimeout is what bounds the wait.
 func upstreamZipDigest(ctx context.Context, upstreams map[string]*Upstream, c Coordinates) (string, bool) {
 	u := upstreams[c.Hostname]
-	if u == nil || u.Degraded() {
+	if u == nil {
 		return "", false
 	}
 	lookup, cancel := context.WithTimeout(ctx, digestLookupTimeout)

@@ -66,7 +66,10 @@ func PlatformsForVersion(versions []VersionMeta, version string) ([]PlatformMeta
 //
 // A platform whose metadata could not be served anyway (a malformed platform or
 // filename, which the archive endpoint refuses) is left out rather than failing
-// the version for everyone else.
+// the version for everyone else. Metadata without a filename is different: that is
+// not a package but a broken answer served with a 200, and since the index is
+// cached for good, leaving the platform out would lose it for good. For the same
+// reason an index without any archive is an error.
 func BuildArchivesIndex(ctx context.Context, u *Upstream, c Coordinates, platforms []PlatformMeta) (ArchivesIndex, error) {
 	type result struct {
 		platform string
@@ -92,6 +95,9 @@ func BuildArchivesIndex(ctx context.Context, u *Upstream, c Coordinates, platfor
 			defer func() { <-sem }()
 
 			meta, err := u.GetDownload(ctx, c, p.OS, p.Arch)
+			if err == nil && meta.Filename == "" {
+				err = fmt.Errorf("upstream: package metadata for %s_%s has no filename", p.OS, p.Arch)
+			}
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
@@ -118,6 +124,9 @@ func BuildArchivesIndex(ctx context.Context, u *Upstream, c Coordinates, platfor
 
 	if firstErr != nil {
 		return ArchivesIndex{}, firstErr
+	}
+	if len(results) == 0 {
+		return ArchivesIndex{}, fmt.Errorf("upstream: no usable package for version %s", c.Version)
 	}
 
 	idx := ArchivesIndex{Archives: make(map[string]Archive, len(results))}
