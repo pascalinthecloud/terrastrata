@@ -3,6 +3,7 @@ package config
 import (
 	"log/slog"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -276,7 +277,7 @@ func TestParseByteSize(t *testing.T) {
 			t.Errorf("parseByteSize(%q) = %d, want %d", in, got, want)
 		}
 	}
-	for _, bad := range []string{"abc", "-5", "10XB", "1.2.3G"} {
+	for _, bad := range []string{"abc", "-5", "10XB", "1.2.3G", "NaN", "Inf", "1e30", "9223372036854775808"} {
 		if _, err := parseByteSize(bad); err == nil {
 			t.Errorf("parseByteSize(%q): expected error", bad)
 		}
@@ -322,7 +323,7 @@ func clearEnv(t *testing.T) {
 		"LISTEN_ADDR", "CACHE_DIR", "UPSTREAM_BASE", "MIRROR_HOSTNAME", "AUTH_TOKEN", "LOG_LEVEL", "INDEX_TTL",
 		"S3_BUCKET", "S3_PREFIX", "S3_ENDPOINT", "S3_REGION", "S3_ACCESS_KEY", "S3_SECRET_KEY",
 		"PREWARM_PROVIDERS", "PREWARM_PLATFORMS", "CACHE_MAX_BYTES",
-		"MODULES_ENABLED", "MODULES_UPSTREAM_BASE",
+		"MODULES_ENABLED", "MODULES_UPSTREAM_BASE", "SHUTDOWN_DELAY", "SHUTDOWN_TIMEOUT",
 	} {
 		t.Setenv(k, "")
 	}
@@ -512,5 +513,63 @@ func TestParseUpstreamsRejectsBadInput(t *testing.T) {
 				t.Errorf("FromEnv(UPSTREAM_BASE=%q) = nil error, want a failure", tc.upstream)
 			}
 		})
+	}
+}
+
+func TestFromEnvShutdown(t *testing.T) {
+	clearEnv(t)
+	cfg, err := FromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ShutdownDelay != 0 || cfg.ShutdownTimeout != DefaultShutdownTimeout {
+		t.Errorf("defaults = %v, %v", cfg.ShutdownDelay, cfg.ShutdownTimeout)
+	}
+	t.Setenv("SHUTDOWN_DELAY", "5s")
+	t.Setenv("SHUTDOWN_TIMEOUT", "1m")
+	if cfg, err = FromEnv(); err != nil || cfg.ShutdownDelay != 5*time.Second || cfg.ShutdownTimeout != time.Minute {
+		t.Errorf("got %v, %v, %v", cfg.ShutdownDelay, cfg.ShutdownTimeout, err)
+	}
+	t.Setenv("SHUTDOWN_DELAY", "-1s")
+	if _, err := FromEnv(); err == nil || !strings.Contains(err.Error(), "SHUTDOWN_DELAY") {
+		t.Errorf("err = %v, want it to name SHUTDOWN_DELAY", err)
+	}
+}
+
+// Such a token can never match a header, so it would lock out every client while
+// looking perfectly fine in the Secret.
+func TestFromEnvRejectsAnUnusableAuthToken(t *testing.T) {
+	for _, token := range []string{"s3cret\n", " s3cret", "s3\ncret", " "} {
+		clearEnv(t)
+		t.Setenv("AUTH_TOKEN", token)
+		_, err := FromEnv()
+		if err == nil {
+			t.Errorf("AUTH_TOKEN %q was accepted", token)
+		} else if strings.Contains(err.Error(), "s3") {
+			t.Errorf("the error repeats the token: %v", err)
+		}
+	}
+	clearEnv(t)
+	t.Setenv("AUTH_TOKEN", "s3cret with spaces")
+	if _, err := FromEnv(); err != nil {
+		t.Errorf("a usable token was refused: %v", err)
+	}
+}
+
+func TestErrorsDoNotRepeatCredentials(t *testing.T) {
+	for _, base := range []string{
+		"https://user:hunter2@a.example,https://user:hunter2@a.example",
+		"ftp://user:hunter2@a.example",
+		"user:hunter2@a.example",
+		"https://user:hunter2@a.example:port",
+	} {
+		clearEnv(t)
+		t.Setenv("UPSTREAM_BASE", base)
+		_, err := FromEnv()
+		if err == nil {
+			t.Errorf("%q was accepted", base)
+		} else if strings.Contains(err.Error(), "hunter2") {
+			t.Errorf("error repeats the password: %v", err)
+		}
 	}
 }

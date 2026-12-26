@@ -4,9 +4,12 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"errors"
 	"io"
 	"strings"
 	"testing"
+
+	"github.com/pascalinthecloud/terrastrata/internal/iox"
 )
 
 // tarEntry is one file or directory to place in a test archive.
@@ -118,12 +121,8 @@ func TestRepackStripRoot(t *testing.T) {
 	})
 
 	var out bytes.Buffer
-	n, err := repackStripRoot(&out, bytes.NewReader(in))
-	if err != nil {
+	if err := repackStripRoot(&out, bytes.NewReader(in), maxUnpackedBytes); err != nil {
 		t.Fatalf("repackStripRoot: %v", err)
-	}
-	if n != int64(out.Len()) {
-		t.Errorf("reported size %d, wrote %d", n, out.Len())
 	}
 
 	files, names := readTarGz(t, out.Bytes())
@@ -204,10 +203,66 @@ func TestRepackStripRootRejectsBadArchives(t *testing.T) {
 			},
 			want: "outside the archive root",
 		},
+		{
+			// Lexically "y" is "secret" at the root; on disk "d/l" is the root and
+			// "d/l/.." the directory above it.
+			name: "entry beneath a symlink",
+			entries: []tarEntry{
+				{name: "repo-abc/d/l", typeflag: tar.TypeSymlink, linkname: ".."},
+				{name: "repo-abc/d/l/evil.tf", body: "x"},
+			},
+			want: "beneath the symlink",
+		},
+		{
+			name: "symlink replacing a directory with contents",
+			entries: []tarEntry{
+				{name: "repo-abc/d/main.tf", body: "x"},
+				{name: "repo-abc/d", typeflag: tar.TypeSymlink, linkname: "e"},
+			},
+			want: "replaces a directory",
+		},
+		{
+			// As "h" the link's target would resolve from the top level, and lead
+			// out of the tree.
+			name: "hard link to a symlink",
+			entries: []tarEntry{
+				{name: "repo-abc/a/b/l", typeflag: tar.TypeSymlink, linkname: "../../x"},
+				{name: "repo-abc/h", typeflag: tar.TypeLink, linkname: "repo-abc/a/b/l"},
+			},
+			want: "hard link targets the symlink",
+		},
+		{
+			name: "hard link to a later symlink",
+			entries: []tarEntry{
+				{name: "repo-abc/h", typeflag: tar.TypeLink, linkname: "repo-abc/a/b/l"},
+				{name: "repo-abc/a/b/l", typeflag: tar.TypeSymlink, linkname: "../../x"},
+			},
+			want: "hard link targets the symlink",
+		},
+		{
+			// "d/l" is "a/b", so this is the first case by a detour.
+			name: "hard link through a symlink",
+			entries: []tarEntry{
+				{name: "repo-abc/a/b/l", typeflag: tar.TypeSymlink, linkname: "../../x"},
+				{name: "repo-abc/d/l", typeflag: tar.TypeSymlink, linkname: "../a/b"},
+				{name: "repo-abc/h", typeflag: tar.TypeLink, linkname: "repo-abc/d/l/l"},
+			},
+			want: "beneath the symlink",
+		},
+		{
+			name:    "device node",
+			entries: []tarEntry{{name: "repo-abc/null", typeflag: tar.TypeChar}},
+			want:    "unsupported type",
+		},
+		{
+			name:    "fifo",
+			entries: []tarEntry{{name: "repo-abc/pipe", typeflag: tar.TypeFifo}},
+			want:    "unsupported type",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := repackStripRoot(io.Discard, bytes.NewReader(makeTarGz(t, tc.entries)))
+			err := repackStripRoot(io.Discard, bytes.NewReader(makeTarGz(t, tc.entries)), maxUnpackedBytes)
 			if err == nil {
 				t.Fatalf("repackStripRoot = nil error, want %q", tc.want)
 			}
@@ -231,7 +286,7 @@ func TestRepackStripRootKeepsInTreeLinks(t *testing.T) {
 	})
 
 	var out bytes.Buffer
-	if _, err := repackStripRoot(&out, bytes.NewReader(in)); err != nil {
+	if err := repackStripRoot(&out, bytes.NewReader(in), maxUnpackedBytes); err != nil {
 		t.Fatalf("repackStripRoot: %v", err)
 	}
 
@@ -244,8 +299,86 @@ func TestRepackStripRootKeepsInTreeLinks(t *testing.T) {
 	}
 }
 
+// Two links that each resolve inside the tree when read as strings, but walk out
+// of it when followed: "d/l" is the root, so "d/l/../secret" is a sibling of it.
+// The target is rewritten to what was actually checked.
+func TestRepackStripRootFlattensSymlinkChains(t *testing.T) {
+	in := makeTarGz(t, []tarEntry{
+		{name: "repo-abc/main.tf", body: "x"},
+		{name: "repo-abc/d/l", typeflag: tar.TypeSymlink, linkname: ".."},
+		{name: "repo-abc/y", typeflag: tar.TypeSymlink, linkname: "d/l/../secret"},
+	})
+	var out bytes.Buffer
+	if err := repackStripRoot(&out, bytes.NewReader(in), maxUnpackedBytes); err != nil {
+		t.Fatalf("repackStripRoot: %v", err)
+	}
+	_, _, links := readTarGzLinks(t, out.Bytes())
+	if got := links["y"]; got != "d/secret" {
+		t.Errorf("target of y = %q, want %q", got, "d/secret")
+	}
+}
+
+func TestRepackStripRootCapsTheUnpackedSize(t *testing.T) {
+	in := makeTarGz(t, []tarEntry{{name: "repo-abc/zeros", body: strings.Repeat("\x00", 4<<20)}})
+	if len(in) > 64<<10 {
+		t.Fatalf("test archive is %d bytes compressed, too large to make the point", len(in))
+	}
+	err := repackStripRoot(io.Discard, bytes.NewReader(in), 1<<20)
+	if !errors.Is(err, iox.ErrTooLarge) {
+		t.Errorf("err = %v, want ErrTooLarge", err)
+	}
+}
+
+func TestRepackStripRootDropsSpecialModeBits(t *testing.T) {
+	var in bytes.Buffer
+	gw := gzip.NewWriter(&in)
+	tw := tar.NewWriter(gw)
+	_ = tw.WriteHeader(&tar.Header{Name: "repo-abc/run.sh", Mode: 0o4755, Typeflag: tar.TypeReg})
+	_ = tw.Close()
+	_ = gw.Close()
+
+	var out bytes.Buffer
+	if err := repackStripRoot(&out, &in, maxUnpackedBytes); err != nil {
+		t.Fatal(err)
+	}
+	gr, err := gzip.NewReader(&out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hdr, err := tar.NewReader(gr).Next()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hdr.Mode != 0o755 {
+		t.Errorf("mode = %o, want 755", hdr.Mode)
+	}
+}
+
 func TestRepackStripRootRejectsNonGzip(t *testing.T) {
-	if _, err := repackStripRoot(io.Discard, strings.NewReader("not a gzip stream")); err == nil {
+	if err := repackStripRoot(io.Discard, strings.NewReader("not a gzip stream"), maxUnpackedBytes); err == nil {
 		t.Error("expected an error for a non-gzip body, got nil")
+	}
+}
+
+// The module protocol publishes no checksums, which leaves the gzip trailer as
+// the only thing that can tell a damaged archive from a good one.
+func TestRepackStripRootChecksTheGzipTrailer(t *testing.T) {
+	good := makeTarGz(t, []tarEntry{{name: "repo-abc/main.tf", body: "ok"}})
+
+	flipped := bytes.Clone(good)
+	flipped[len(flipped)-8] ^= 0xff // first byte of the CRC-32
+	if err := repackStripRoot(io.Discard, bytes.NewReader(flipped), 1<<20); !errors.Is(err, gzip.ErrChecksum) {
+		t.Errorf("wrong checksum: err = %v, want %v", err, gzip.ErrChecksum)
+	}
+	if err := repackStripRoot(io.Discard, bytes.NewReader(good[:len(good)-4]), 1<<20); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("cut-off trailer: err = %v, want %v", err, io.ErrUnexpectedEOF)
+	}
+
+	src := bytes.NewReader(append(bytes.Clone(good), strings.Repeat("junk", 5000)...))
+	if err := repackStripRoot(io.Discard, src, 1<<20); err != nil {
+		t.Errorf("junk after the stream: %v", err)
+	}
+	if src.Len() != 0 {
+		t.Errorf("%d bytes left unread, so the download would count as abandoned", src.Len())
 	}
 }

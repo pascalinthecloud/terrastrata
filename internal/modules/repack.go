@@ -8,7 +8,17 @@ import (
 	"io"
 	"path"
 	"strings"
+
+	"github.com/pascalinthecloud/terrastrata/internal/iox"
 )
+
+// maxEntries caps the number of files in a repacked archive. It bounds the
+// bookkeeping below, and what a tiny archive of empty files can do to a client's
+// inode table.
+const maxEntries = 100_000
+
+// errEscapes reports an archive entry that would leave the extraction root.
+var errEscapes = errors.New("escapes the root")
 
 // repackStripRoot copies a gzipped tar from r to w, removing the single
 // top-level directory every entry sits under.
@@ -26,27 +36,34 @@ import (
 // "repo-1.2.3". Reading the actual entry names is robust for tags and commit
 // SHAs alike.
 //
-// It returns the number of bytes written.
-func repackStripRoot(w io.Writer, r io.Reader) (int64, error) {
+// maxUnpacked bounds the decompressed size.
+func repackStripRoot(w io.Writer, r io.Reader, maxUnpacked int64) error {
 	gr, err := gzip.NewReader(r)
 	if err != nil {
-		return 0, fmt.Errorf("modules: read gzip: %w", err)
+		return fmt.Errorf("modules: read gzip: %w", err)
 	}
 	defer func() { _ = gr.Close() }()
 
-	counter := &countingWriter{w: w}
-	gw := gzip.NewWriter(counter)
+	gw := gzip.NewWriter(w)
 	tw := tar.NewWriter(gw)
-	tr := tar.NewReader(gr)
+	unpacked := iox.NewCapReader(gr, maxUnpacked)
+	tr := tar.NewReader(unpacked)
 
-	var root string
+	var (
+		root    string
+		entries int
+		tree    = newLinkTree()
+	)
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
-			return 0, fmt.Errorf("modules: read tar: %w", err)
+			return fmt.Errorf("modules: read tar: %w", err)
+		}
+		if entries++; entries > maxEntries {
+			return fmt.Errorf("modules: archive has more than %d entries", maxEntries)
 		}
 
 		// PAX extended-header records are tar metadata, not files. GitHub
@@ -64,8 +81,8 @@ func repackStripRoot(w io.Writer, r io.Reader) (int64, error) {
 		// Refuse anything that would escape the extraction root. Terraform
 		// unpacks what we serve, so a malicious archive must not pass through
 		// us unexamined.
-		if path.IsAbs(name) || name == ".." || strings.HasPrefix(name, "../") {
-			return 0, fmt.Errorf("modules: archive entry %q escapes the root", hdr.Name)
+		if path.IsAbs(name) || escapes(name) {
+			return fmt.Errorf("modules: archive entry %q %w", hdr.Name, errEscapes)
 		}
 
 		first, rest, _ := strings.Cut(name, "/")
@@ -73,50 +90,134 @@ func repackStripRoot(w io.Writer, r io.Reader) (int64, error) {
 			root = first
 		}
 		if first != root {
-			return 0, fmt.Errorf("modules: archive has more than one top-level entry (%q and %q)", root, first)
+			return fmt.Errorf("modules: archive has more than one top-level entry (%q and %q)", root, first)
 		}
 		if rest == "" {
 			// The wrapper directory itself disappears.
 			continue
 		}
 
-		// Link entries carry a second path — the target — which must be checked
-		// too. Terraform extracts what we serve, and the module protocol
-		// publishes no checksum, so a link pointing out of the tree is the one
-		// way a malicious module could reach files outside its own directory on
-		// the client.
-		if err := stripLinkTarget(hdr, root, rest); err != nil {
-			return 0, err
+		switch hdr.Typeflag {
+		case tar.TypeReg, tar.TypeDir:
+		case tar.TypeSymlink, tar.TypeLink:
+			// Link entries carry a second path — the target — which must be
+			// checked too. Terraform extracts what we serve, and the module
+			// protocol publishes no checksum, so a link pointing out of the tree
+			// is the one way a malicious module could reach files outside its own
+			// directory on the client.
+			if err := stripLinkTarget(hdr, root, rest); err != nil {
+				return err
+			}
+		default:
+			// Devices and FIFOs: git cannot produce them, a module has no use for
+			// them.
+			return fmt.Errorf("modules: archive entry %q has unsupported type %q", hdr.Name, hdr.Typeflag)
+		}
+		if err := tree.add(rest, hdr.Typeflag == tar.TypeSymlink); err != nil {
+			return err
+		}
+
+		if hdr.Typeflag == tar.TypeLink {
+			if err := tree.addHardLink(hdr.Linkname); err != nil {
+				return err
+			}
 		}
 
 		hdr.Name = rest
+		hdr.Mode &= 0o777 // no setuid, setgid or sticky bits
 		if err := tw.WriteHeader(hdr); err != nil {
-			return 0, fmt.Errorf("modules: write tar header: %w", err)
+			return fmt.Errorf("modules: write tar header: %w", err)
 		}
 		if hdr.Typeflag == tar.TypeReg {
-			if _, err := io.Copy(tw, tr); err != nil { //nolint:gosec // G110: input is already size-capped by the caller
-				return 0, fmt.Errorf("modules: write tar entry: %w", err)
+			if _, err := io.Copy(tw, tr); err != nil { //nolint:gosec // G110: tr reads through a CapReader
+				return fmt.Errorf("modules: write tar entry: %w", err)
 			}
 		}
 	}
 
 	if root == "" {
-		return 0, errors.New("modules: archive is empty")
+		return errors.New("modules: archive is empty")
+	}
+
+	// The tar trailer ends the loop above before the gzip trailer has been read.
+	// Its checksum is the only corruption check these bytes come with, so read on
+	// to it. Like gunzip, put up with junk behind the stream (ErrHeader).
+	if _, err := io.Copy(io.Discard, unpacked); err != nil && !errors.Is(err, gzip.ErrHeader) {
+		return fmt.Errorf("modules: read gzip: %w", err)
+	}
+	// Then finish the download, which only counts as complete at its EOF.
+	if _, err := io.Copy(io.Discard, r); err != nil {
+		return fmt.Errorf("modules: read archive: %w", err)
 	}
 	if err := tw.Close(); err != nil {
-		return 0, fmt.Errorf("modules: close tar: %w", err)
+		return fmt.Errorf("modules: close tar: %w", err)
 	}
 	if err := gw.Close(); err != nil {
-		return 0, fmt.Errorf("modules: close gzip: %w", err)
+		return fmt.Errorf("modules: close gzip: %w", err)
 	}
-	return counter.n, nil
+	return nil
+}
+
+// linkTree rejects archives in which a symlink stands in for a directory.
+//
+// Every other check here is lexical, comparing paths as strings. That is only
+// sound while a path means what it says: once "d" is a symlink, "d/../x" is no
+// longer "x", and a chain of links that each look harmless walks out of the tree.
+// So no entry may sit beneath a symlink. Nor may a hard link lead to one: it would
+// be the same symlink in another place, where its relative target means something
+// else. git cannot produce either.
+type linkTree struct {
+	links map[string]struct{} // symlinks seen
+	dirs  map[string]struct{} // every parent directory of an entry seen
+	hard  map[string]struct{} // every hard link target seen
+}
+
+func newLinkTree() *linkTree {
+	return &linkTree{links: map[string]struct{}{}, dirs: map[string]struct{}{}, hard: map[string]struct{}{}}
+}
+
+// add records an entry, whichever of link and contents comes first.
+func (t *linkTree) add(name string, symlink bool) error {
+	for dir := path.Dir(name); dir != "."; dir = path.Dir(dir) {
+		if _, ok := t.links[dir]; ok {
+			return fmt.Errorf("modules: archive entry %q is beneath the symlink %q", name, dir)
+		}
+		if _, ok := t.dirs[dir]; ok {
+			break // so are its parents
+		}
+		if len(t.dirs) >= maxEntries {
+			return fmt.Errorf("modules: archive has more than %d directories", maxEntries)
+		}
+		t.dirs[dir] = struct{}{}
+	}
+	if symlink {
+		if _, ok := t.dirs[name]; ok {
+			return fmt.Errorf("modules: archive symlink %q replaces a directory", name)
+		}
+		if _, ok := t.hard[name]; ok {
+			return fmt.Errorf("modules: archive hard link targets the symlink %q", name)
+		}
+		t.links[name] = struct{}{}
+	}
+	return nil
+}
+
+// addHardLink records the target of a hard link. It counts as an entry itself, so
+// that it cannot reach a symlink by way of another one either.
+func (t *linkTree) addHardLink(target string) error {
+	if _, ok := t.links[target]; ok {
+		return fmt.Errorf("modules: archive hard link targets the symlink %q", target)
+	}
+	t.hard[target] = struct{}{}
+	return t.add(target, false)
 }
 
 // stripLinkTarget validates (and for hard links rewrites) a link entry's
 // target. name is the entry's path with the wrapper directory already removed.
 //
-//   - A symlink target is relative to the link's own directory, and is kept
-//     verbatim as long as it resolves inside the tree.
+//   - A symlink target is relative to the link's own directory, and is kept as
+//     long as it resolves inside the tree. It is written out cleaned, so that a
+//     target such as "d/link/../x" resolves the way it was checked.
 //   - A hard link target is relative to the archive root, so it still carries
 //     the wrapper prefix every name was just stripped of, and must be stripped
 //     the same way or it would point at a path this archive no longer contains.
@@ -134,12 +235,13 @@ func stripLinkTarget(hdr *tar.Header, root, name string) error {
 		//nolint:gosec // G305: this *is* the traversal check — the joined path is
 		// only tested for escape, never opened or written.
 		if escapes(path.Join(path.Dir(name), target)) {
-			return fmt.Errorf("modules: archive symlink %q escapes the root (target %q)", hdr.Name, target)
+			return fmt.Errorf("modules: archive symlink %q %w (target %q)", hdr.Name, errEscapes, target)
 		}
+		hdr.Linkname = path.Clean(target)
 	case tar.TypeLink:
 		target := path.Clean(strings.TrimPrefix(hdr.Linkname, "./"))
 		if path.IsAbs(target) || escapes(target) {
-			return fmt.Errorf("modules: archive hard link %q escapes the root (target %q)", hdr.Name, hdr.Linkname)
+			return fmt.Errorf("modules: archive hard link %q %w (target %q)", hdr.Name, errEscapes, hdr.Linkname)
 		}
 		first, rest, _ := strings.Cut(target, "/")
 		if first != root || rest == "" {
@@ -153,30 +255,4 @@ func stripLinkTarget(hdr *tar.Header, root, name string) error {
 // escapes reports whether a cleaned, root-relative path leaves the tree.
 func escapes(p string) bool {
 	return p == ".." || strings.HasPrefix(p, "../")
-}
-
-// countingWriter counts the bytes written through it.
-type countingWriter struct {
-	w io.Writer
-	n int64
-}
-
-func (c *countingWriter) Write(p []byte) (int, error) {
-	n, err := c.w.Write(p)
-	c.n += int64(n)
-	return n, err
-}
-
-// countingReader counts the bytes read through it, so a repack can enforce the
-// size cap against the bytes actually pulled from upstream rather than the
-// (smaller) bytes it produces.
-type countingReader struct {
-	r io.Reader
-	n int64
-}
-
-func (c *countingReader) Read(p []byte) (int, error) {
-	n, err := c.r.Read(p)
-	c.n += int64(n)
-	return n, err
 }

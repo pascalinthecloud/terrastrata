@@ -1,16 +1,17 @@
 package modules
 
 import (
-	"errors"
 	"fmt"
 	"net/url"
 	"regexp"
 	"strings"
+
+	"github.com/pascalinthecloud/terrastrata/internal/fetch"
 )
 
 // ErrNotFound indicates an upstream module or version does not exist. Handlers
 // map it to an HTTP 404.
-var ErrNotFound = errors.New("modules: not found")
+var ErrNotFound = fetch.ErrNotFound
 
 // VersionsResponse is the module registry "list available versions" response:
 // {"modules":[{"versions":[{"version":"1.0.0"}]}]}. terrastrata serves the

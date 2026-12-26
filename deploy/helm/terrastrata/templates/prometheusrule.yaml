@@ -1,0 +1,77 @@
+{{- if .Values.prometheusRule.enabled }}
+{{- $sel := printf "namespace=%q,service=%q" .Release.Namespace (include "terrastrata.fullname" .) }}
+{{- $docs := "https://pascalinthecloud.github.io/terrastrata/guides/observability/#alerts" }}
+{{- $alerts := list
+  (dict "name" "TerrastrataIntegrityFailure" "severity" "critical"
+    "expr" (printf "increase(terrastrata_cache_integrity_failures_total{%s}[15m]) > 0" $sel)
+    "summary" "Shared storage returned a tampered or corrupt object"
+    "description" "An object from the S3 bucket failed verification. It was refetched, so clients were unaffected. Find out who can write to the bucket; the log line names the object.")
+  (dict "name" "TerrastrataUnverifiedArchives" "severity" "warning"
+    "expr" (printf "increase(terrastrata_cache_unverified_archives_total{%s}[1h]) > 0" $sel)
+    "summary" "Provider archives from shared storage were served unverified"
+    "description" "There was no digest to check them against: the registry could not be reached and the cache holds no archives index for them.")
+  (dict "name" "TerrastrataRequestsFailing" "severity" "critical" "for" "10m"
+    "expr" (printf "sum(rate(terrastrata_http_requests_total{%s,code=~\"5..|aborted\"}[5m])) / sum(rate(terrastrata_http_requests_total{%s,route!~\".*/(health|metrics)\"}[5m])) > 0.05" $sel $sel)
+    "summary" "More than 5% of requests fail"
+    "description" "{{ $value | humanizePercentage }} of requests end in a 5xx or a cut-off response, which fails terraform init.")
+  (dict "name" "TerrastrataServingStale" "severity" "warning" "for" "5m"
+    "expr" (printf "sum by (upstream) (rate(terrastrata_versions_index_total{%s,outcome=\"stale\"}[10m])) > 0" $sel)
+    "summary" "Running on cached data because {{ $labels.upstream }} is failing"
+    "description" "Cached providers keep working. New versions are invisible, and anything not yet cached fails.")
+  (dict "name" "TerrastrataUpstreamFailing" "severity" "warning" "for" "10m"
+    "expr" (printf "sum by (upstream) (rate(terrastrata_upstream_requests_total{%s,outcome=~\"server_error|timeout|rate_limited|error\"}[10m])) / sum by (upstream) (rate(terrastrata_upstream_requests_total{%s}[10m])) > 0.5" $sel $sel)
+    "summary" "Most requests to {{ $labels.upstream }} fail"
+    "description" "{{ $value | humanizePercentage }} of requests to the registry, or to the hosts it sends downloads to, fail. The outcome label says how.")
+  (dict "name" "TerrastrataCacheErrors" "severity" "warning" "for" "15m"
+    "expr" (printf "sum by (layer, operation) (rate(terrastrata_cache_operations_total{%s,result=\"error\"}[10m])) > 0" $sel)
+    "summary" "The {{ $labels.layer }} cache layer fails on {{ $labels.operation }}"
+    "description" "Requests still succeed, but are not cached the way they should be. For the local layer check the volume, for the durable layer the bucket and its credentials.")
+  (dict "name" "TerrastrataUploadsBacklog" "severity" "warning" "for" "15m"
+    "expr" (printf "terrastrata_cache_pending_uploads{%s} > 20" $sel)
+    "summary" "Uploads to S3 are not keeping up"
+    "description" "{{ $value }} uploads are waiting on {{ $labels.pod }}. Whatever is still pending when the pod is killed has to be downloaded from upstream again.")
+  (dict "name" "TerrastrataCacheOverBudget" "severity" "warning" "for" "15m"
+    "expr" (printf "terrastrata_cache_size_bytes{%s} > 1.1 * (terrastrata_cache_max_bytes{%s} > 0)" $sel $sel)
+    "summary" "The local cache is over its budget and eviction does not bring it down"
+    "description" "The volume will fill up. Look for \"cache evict failed\" in the logs.")
+}}
+{{- $names := list }}
+{{- range $alerts }}{{ $names = append $names .name }}{{ end }}
+{{- range .Values.prometheusRule.disabled }}
+{{- if not (has . $names) }}
+{{- fail (printf "terrastrata: prometheusRule.disabled names an unknown alert %q (known: %s)" . (join ", " $names)) }}
+{{- end }}
+{{- end }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "terrastrata.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "terrastrata.labels" . | nindent 4 }}
+    {{- with .Values.prometheusRule.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: terrastrata
+      rules:
+        {{- range $alerts }}
+        {{- if not (has .name $.Values.prometheusRule.disabled) }}
+        - alert: {{ .name }}
+          expr: {{ .expr | quote }}
+          {{- with .for }}
+          for: {{ . }}
+          {{- end }}
+          labels:
+            severity: {{ .severity }}
+            {{- with $.Values.prometheusRule.alertLabels }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          annotations:
+            summary: {{ .summary | quote }}
+            description: {{ .description | quote }}
+            runbook_url: {{ $docs }}
+        {{- end }}
+        {{- end }}
+{{- end }}

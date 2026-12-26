@@ -9,12 +9,15 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"time"
+
+	"github.com/pascalinthecloud/terrastrata/internal/iox"
 )
 
 // Integrity of the durable cache layer.
 //
 // A provider archive is verified against the registry's published SHA-256 before
-// it is cached (see stageVerifiedZip), so anything this process wrote is known
+// it is cached (see Handler.fetchZip), so anything this process wrote is known
 // good. The durable layer is different: it is shared between replicas, outlives
 // every one of them, and is reachable by anything holding the bucket
 // credentials. It is the one cache input terrastrata did not produce itself.
@@ -42,28 +45,55 @@ type CacheReader interface {
 	Get(ctx context.Context, key string) (io.ReadCloser, bool, error)
 }
 
+// maxIndexBytes caps an archives index read from shared storage. Real ones are a
+// few kilobytes.
+const maxIndexBytes = 8 << 20
+
+// digestLookupTimeout bounds step 1. A client is waiting, so an
+// unresponsive registry must not hold up a cached archive for longer.
+const digestLookupTimeout = 5 * time.Second
+
+// VerifierOptions configures DurableVerifier.
+type VerifierOptions struct {
+	// Index reads back our own archives index as the offline fallback. Passing
+	// the full cache is intended, so that index may itself come from the durable
+	// layer.
+	Index CacheReader
+	// Upstreams is keyed by served hostname, as the handler keys it, and is asked
+	// for the authoritative digest first.
+	Upstreams map[string]*Upstream
+	// OnUnverified, if set, is called for each archive that passes because no
+	// digest was available to check it against.
+	OnUnverified func()
+	Logger       *slog.Logger
+}
+
 // DurableVerifier returns a verifier for objects arriving from the durable cache
-// layer.
-//
-// upstreams is keyed by served hostname, as the handler keys it, and is asked for
-// the authoritative digest first. index reads back our own archives index as the
-// offline fallback; passing the full cache is intended, so that index may itself
-// come from the durable layer.
-//
-// Objects it cannot check — the JSON indexes, module objects, an archive whose
-// digest is available from nowhere — pass.
-func DurableVerifier(index CacheReader, upstreams map[string]*Upstream, log *slog.Logger) func(ctx context.Context, key string, r io.Reader) error {
+// layer. It checks provider archives against a digest and archives indexes for
+// URLs that lead anywhere but back here. Everything else passes: versions indexes
+// and module objects have nothing to be checked against.
+func DurableVerifier(opts VerifierOptions) func(ctx context.Context, key string, r io.Reader) error {
 	return func(ctx context.Context, key string, r io.Reader) error {
+		if c, ok := archivesKeyCoordinates(key); ok {
+			body, err := iox.ReadAll(r, maxIndexBytes)
+			if err != nil {
+				return fmt.Errorf("mirror: read durable archives index: %w", err)
+			}
+			return checkArchivesIndex(c, body)
+		}
 		c, ok := zipKeyCoordinates(key)
 		if !ok {
-			return nil // not a provider archive
-		}
-		want, source, ok := expectedZipDigest(ctx, index, upstreams, c)
-		if !ok {
-			log.Warn("serving a durable archive unverified: no digest available", "key", key)
 			return nil
 		}
-		log.Debug("verifying durable archive", "key", key, "digest_source", source)
+		want, source, ok := expectedZipDigest(ctx, opts.Index, opts.Upstreams, c)
+		if !ok {
+			opts.Logger.WarnContext(ctx, "serving a durable archive unverified: no digest available", "key", key)
+			if opts.OnUnverified != nil {
+				opts.OnUnverified()
+			}
+			return nil
+		}
+		opts.Logger.DebugContext(ctx, "verifying durable archive", "key", key, "digest_source", source)
 
 		hasher := sha256.New()
 		if _, err := io.Copy(hasher, r); err != nil {
@@ -75,6 +105,25 @@ func DurableVerifier(index CacheReader, upstreams map[string]*Upstream, log *slo
 		}
 		return nil
 	}
+}
+
+// archivesKeyCoordinates is the inverse of ArchivesCacheKey, validating like
+// zipKeyCoordinates.
+func archivesKeyCoordinates(key string) (Coordinates, bool) {
+	parts := strings.Split(key, "/")
+	if len(parts) != 4 {
+		return Coordinates{}, false
+	}
+	version, ok := strings.CutSuffix(parts[3], ".json")
+	if !ok {
+		return Coordinates{}, false
+	}
+	c, err := ValidateProvider(parts[0], parts[1], parts[2])
+	if err != nil {
+		return Coordinates{}, false
+	}
+	c, err = c.withVersion(version) // "index" is not a version
+	return c, err == nil
 }
 
 // zipKeyCoordinates is the inverse of ZipCacheKey. It re-validates every
@@ -118,13 +167,19 @@ func expectedZipDigest(ctx context.Context, index CacheReader, upstreams map[str
 // upstreamZipDigest asks the registry what c's archive should hash to. Any
 // failure — no client for the hostname, network down, a filename that no longer
 // matches — means "no answer", not an error: the caller falls back.
+//
+// The registry is asked even while it counts as degraded. That state can come from
+// a single failed request, and the fallback is a digest from the very storage under
+// suspicion; digestLookupTimeout is what bounds the wait.
 func upstreamZipDigest(ctx context.Context, upstreams map[string]*Upstream, c Coordinates) (string, bool) {
-	u := upstreams[strings.ToLower(c.Hostname)]
+	u := upstreams[c.Hostname]
 	if u == nil {
 		return "", false
 	}
+	lookup, cancel := context.WithTimeout(ctx, digestLookupTimeout)
+	defer cancel()
 	osName, arch, _ := strings.Cut(c.Platform, "_")
-	meta, err := u.GetDownload(ctx, c, osName, arch)
+	meta, err := u.GetDownload(lookup, c, osName, arch)
 	if err != nil {
 		return "", false
 	}
@@ -144,10 +199,12 @@ func publishedZipDigest(ctx context.Context, index CacheReader, c Coordinates) (
 	}
 	defer func() { _ = rc.Close() }()
 
-	// The index is a small JSON document; the bound guards against a corrupt or
-	// hostile object in the same shared storage we are checking.
+	body, err := iox.ReadAll(rc, maxIndexBytes)
+	if err != nil {
+		return "", false
+	}
 	var idx ArchivesIndex
-	if err := json.NewDecoder(io.LimitReader(rc, 8<<20)).Decode(&idx); err != nil {
+	if err := json.Unmarshal(body, &idx); err != nil {
 		return "", false
 	}
 	archive, ok := idx.Archives[c.Platform]

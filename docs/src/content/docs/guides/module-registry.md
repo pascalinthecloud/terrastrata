@@ -80,8 +80,10 @@ INFO module API path resolved by service discovery
 A registry that serves no discovery document falls back to `/v1/modules/`, which
 is what the public registry uses, and the fallback is logged as a warning so a
 404-ing private registry is diagnosable rather than mysterious. Discovery is
-resolved once per process and retried at most every five minutes while it fails,
-so it costs nothing per request. A document advertising a plain-http address is
+resolved once per process, and retried after five minutes when the registry has no
+such document, or after 15 seconds when it could not be asked. Until it has been
+asked, a 404 from the assumed path is reported as an upstream error (502) rather
+than as a module that does not exist. A document advertising a plain-http address is
 refused when the upstream itself is https — that would be a downgrade anyone on
 the path could ask for.
 
@@ -111,14 +113,16 @@ every other route.
 The module registry protocol publishes none, so a module archive cannot be
 verified against upstream-published bytes the way a provider zip is (checked
 against the registry's SHA-256 before caching). Integrity here rests on the
-https-only fetch plus a 512 MiB size cap.
+https-only fetch (redirects included) and the archive's own gzip checksum, which
+catches damage but not tampering.
 :::
 
-What terrastrata does check is the archive's *shape*: while stripping the wrapper
+What terrastrata does check is the archive's *shape*. While stripping the wrapper
 directory it rejects any entry whose name escapes the root, any absolute or
-escaping symlink target, and any hard link pointing outside the archive — a
-malicious module cannot use terrastrata to hand your agents a tarball that writes
-outside its own directory.
+escaping symlink target, any entry placed beneath a symlink, any hard link pointing
+outside the archive or to a symlink, and device nodes and FIFOs. A malicious module cannot use
+terrastrata to hand your agents a tarball that writes outside its own directory. An
+archive may be up to 512 MiB packed, 1 GiB unpacked, and 100,000 entries.
 
 If the missing checksums are unacceptable for your threat model, leave
 `MODULES_ENABLED` off and let module traffic go direct.

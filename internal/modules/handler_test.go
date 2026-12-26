@@ -1,11 +1,14 @@
 package modules
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,6 +34,8 @@ type fakeRegistry struct {
 	getOverride string
 	// versionsFail makes the versions endpoint fail, for the serve-stale path.
 	versionsFail atomic.Bool
+	// slow holds the metadata endpoints for a moment.
+	slow bool
 	// archiveDelay widens the window in which concurrent archive requests
 	// overlap, making coalescing observable.
 	archiveDelay time.Duration
@@ -43,6 +48,9 @@ func newFakeRegistry(t *testing.T) *fakeRegistry {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/modules/ns/vpc/aws/versions", func(w http.ResponseWriter, _ *http.Request) {
 		fr.versionsHits.Add(1)
+		if fr.slow {
+			time.Sleep(50 * time.Millisecond)
+		}
 		if fr.versionsFail.Load() {
 			http.Error(w, "upstream down", http.StatusInternalServerError)
 			return
@@ -53,8 +61,14 @@ func newFakeRegistry(t *testing.T) *fakeRegistry {
 			},
 		})
 	})
+	mux.HandleFunc("GET /v1/modules/ns/broken/aws/versions", func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "upstream down", http.StatusInternalServerError)
+	})
 	mux.HandleFunc("GET /v1/modules/ns/vpc/aws/1.0.0/download", func(w http.ResponseWriter, _ *http.Request) {
 		fr.downloadHits.Add(1)
+		if fr.slow {
+			time.Sleep(50 * time.Millisecond)
+		}
 		get := fr.getOverride
 		if get == "" {
 			get = fr.server.URL + "/archives/mod.tar.gz//*?archive=tar.gz"
@@ -237,6 +251,9 @@ func TestDownloadPassesThroughUncacheableSource(t *testing.T) {
 	}
 	if got := rec.Header().Get("X-Terraform-Get"); got != fr.getOverride {
 		t.Errorf("X-Terraform-Get = %q, want the upstream value verbatim %q", got, fr.getOverride)
+	}
+	if got := rec.Header().Get("X-Cache"); got != "BYPASS" {
+		t.Errorf("X-Cache = %q, want BYPASS", got)
 	}
 
 	// There is no terrastrata-hosted archive for a bypassed source, so asking
@@ -473,5 +490,85 @@ func TestArchiveUnsignedWhenAuthDisabled(t *testing.T) {
 	}
 	if rec := do(t, mux, archivePathFrom(get)); rec.Code != http.StatusOK {
 		t.Errorf("archive status = %d, want 200", rec.Code)
+	}
+}
+
+// Private registries answer with signed URLs that expire, while the location is
+// cached for good. Once the archive has been evicted, the expired URL must be
+// replaced rather than fail forever.
+func TestArchiveSurvivesAnExpiredLocation(t *testing.T) {
+	var generation atomic.Int64
+	generation.Store(1)
+	reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		current := strconv.FormatInt(generation.Load(), 10)
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/download"):
+			w.Header().Set("X-Terraform-Get", "http://"+r.Host+"/m.tgz?token="+current)
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path != "/m.tgz":
+			http.NotFound(w, r)
+		case r.URL.Query().Get("token") != current:
+			http.Error(w, "expired", http.StatusForbidden)
+		default:
+			_, _ = io.WriteString(w, "archive")
+		}
+	}))
+	t.Cleanup(reg.Close)
+	mux := testMux(newTestHandler(t, reg.URL, 0))
+
+	if rec := do(t, mux, "/v1/modules/ns/vpc/aws/1.0.0/download"); rec.Code != http.StatusNoContent {
+		t.Fatalf("download status = %d", rec.Code)
+	}
+	generation.Store(2)
+	if rec := do(t, mux, "/v1/modules/ns/vpc/aws/1.0.0/archive"); rec.Code != http.StatusOK || rec.Body.String() != "archive" {
+		t.Errorf("archive = %d %q, want it fetched from a renewed location", rec.Code, rec.Body)
+	}
+}
+
+// Sources end up in logs when they cannot be cached, and private registries put
+// tokens in them.
+func TestRedactSource(t *testing.T) {
+	for raw, want := range map[string]string{
+		"git::https://user:s3cret@git.example/r.git?ref=v1": "git::https://git.example/r.git?redacted",
+		"https://gitlab.example/file?token=s3cret":          "https://gitlab.example/file?redacted",
+		"git::ssh://git@git.example/r.git":                  "git::ssh://git.example/r.git",
+		"://s3cret":                                         "(unparseable)",
+	} {
+		if got := redactSource(raw); got != want {
+			t.Errorf("redactSource(%q) = %q, want %q", raw, got, want)
+		}
+	}
+}
+
+type outcomeRecorder struct {
+	NopMetrics
+	versions, downloads []string
+}
+
+func (o *outcomeRecorder) ModuleVersionsOutcome(s string) { o.versions = append(o.versions, s) }
+func (o *outcomeRecorder) ModuleDownload(s string)        { o.downloads = append(o.downloads, s) }
+
+// A client that hangs up is not an upstream error, and must not page anyone.
+func TestOutcomesTellACanceledRequestFromAFailedOne(t *testing.T) {
+	fr := newFakeRegistry(t)
+	h := newTestHandler(t, fr.server.URL, 0)
+	rec := &outcomeRecorder{}
+	h.metrics = rec
+	mux := testMux(h)
+	fr.slow = true // so that the hang-up wins the race with the answer
+
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, path := range []string{"/v1/modules/ns/vpc/aws/versions", "/v1/modules/ns/vpc/aws/1.0.0/download"} {
+		mux.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, path, nil).WithContext(gone))
+	}
+	do(t, mux, "/v1/modules/ns/absent/aws/versions")
+	do(t, mux, "/v1/modules/ns/broken/aws/versions")
+
+	if want := []string{"canceled", "not_found", "error"}; !slices.Equal(rec.versions, want) {
+		t.Errorf("versions outcomes = %v, want %v", rec.versions, want)
+	}
+	if want := []string{"canceled"}; !slices.Equal(rec.downloads, want) {
+		t.Errorf("download outcomes = %v, want %v", rec.downloads, want)
 	}
 }

@@ -33,6 +33,23 @@ other hostname rather than proxying it, so a request for
 every `hostname -> upstream` mapping — and see
 [mirroring several registries](/terrastrata/guides/multiple-registries/).
 
+## 502, or `STALE` responses
+
+terrastrata could not get an answer from the registry. Take the `X-Request-Id` of
+the failing response and filter the logs on it: next to the `http request` line is
+one that says what went wrong. `terrastrata_upstream_requests_total` shows by `outcome`
+whether it is one request or all of them. A `STALE` response is not an error, but
+the same problem with a cached copy to fall back on.
+
+"refusing url ... (https required)" means the registry sent terrastrata to a
+plain-http address, which an https upstream is not trusted to do.
+
+## A download breaks off with an unexpected EOF
+
+The cached file could not be read to its end, so terrastrata cut the connection
+rather than pass off half a file as complete. Look for `aborted` in the logs. This
+points at the volume; delete the file and the next request fetches it again.
+
 ## Terraform refuses the mirror URL
 
 `network_mirror` URLs must be `https`. terrastrata serves plain HTTP, so a
@@ -78,9 +95,10 @@ every pod restart, which is fine with S3 enabled and expensive without it.
 
 ## S3 hits do not seem to happen
 
-Objects land in S3 asynchronously after a local write, so a `Put` that failed shows
-up only in the logs (`durable cache put failed`) — the request itself succeeded.
-Check credentials, and note that a missing bucket is deliberately **not** treated
+Objects land in S3 asynchronously after a local write, so a `Put` that failed does
+not fail the request. It shows up in the logs (`durable cache put failed`) and in
+`terrastrata_cache_operations_total{layer="durable",result="error"}`. Check
+credentials, and note that a missing bucket is deliberately **not** treated
 as a cache miss: it propagates as an error rather than silently disabling
 durability forever.
 
@@ -88,5 +106,6 @@ durability forever.
 
 Configuration is validated up front, so the log line names the problem: a
 half-configured S3 credential pair, credentials without a bucket, an invalid
-`INDEX_TTL`, a bad `LOG_LEVEL`, or a `MIRROR_HOSTNAME` that no route could match.
+`INDEX_TTL`, a bad `LOG_LEVEL`, an `AUTH_TOKEN` with a stray newline (create the
+Secret with `echo -n` or `--from-literal`), or a `MIRROR_HOSTNAME` that no route could match.
 See [configuration](/terrastrata/reference/configuration/).

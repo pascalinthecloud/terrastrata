@@ -65,7 +65,7 @@ func BenchmarkVersionsEnvelope(b *testing.B) {
 	}
 }
 
-func benchHandler(b *testing.B) *Handler {
+func benchHandler(b *testing.B) (*Handler, Cache) {
 	b.Helper()
 	c, err := cache.NewLocal(b.TempDir())
 	if err != nil {
@@ -81,13 +81,13 @@ func benchHandler(b *testing.B) *Handler {
 	if err != nil {
 		b.Fatal(err)
 	}
-	return h
+	return h, c
 }
 
 func BenchmarkServeVersionsHit(b *testing.B) {
-	h := benchHandler(b)
+	h, store := benchHandler(b)
 	c, _ := ValidateProvider("registry.terraform.io", "hashicorp", "azurerm")
-	h.storeVersions(context.Background(), VersionsCacheKey(c), realisticVersions(150))
+	seedVersions(b, store, c, realisticVersions(150), time.Now())
 
 	mux := http.NewServeMux()
 	h.Routes(mux)
@@ -105,12 +105,12 @@ func BenchmarkServeVersionsHit(b *testing.B) {
 
 func BenchmarkServeZipHit(b *testing.B) {
 	const zipSize = 256 * 1024 // 256 KiB
-	h := benchHandler(b)
+	h, store := benchHandler(b)
 	base, _ := ValidateProvider("registry.terraform.io", "hashicorp", "azurerm")
 	cv, _ := base.withVersion("3.110.0")
 	c, _ := cv.withDownload("linux_amd64", "terraform-provider-azurerm_3.110.0_linux_amd64.zip")
 	payload := make([]byte, zipSize)
-	if err := h.cache.Put(context.Background(), ZipCacheKey(c), bytes.NewReader(payload)); err != nil {
+	if err := store.Put(context.Background(), ZipCacheKey(c), bytes.NewReader(payload)); err != nil {
 		b.Fatal(err)
 	}
 

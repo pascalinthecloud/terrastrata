@@ -1,13 +1,14 @@
 terrastrata is deployed.
 
-In-cluster mirror URL:
+In-cluster address (plain HTTP):
   http://{{ include "terrastrata.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}/
 
-Point your Terraform agents at it via ~/.terraformrc:
+Terraform refuses a mirror URL that is not https, so agents have to go through the
+Ingress or Gateway that terminates TLS in front of it. In ~/.terraformrc:
 
   provider_installation {
     network_mirror {
-      url     = "http://{{ include "terrastrata.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}/"
+      url     = "https://{{ if and .Values.ingress.enabled .Values.ingress.hosts }}{{ (first .Values.ingress.hosts).host }}{{ else }}<your Ingress/Gateway hostname>{{ end }}/"
       include = ["registry.terraform.io/*/*"]
     }
     direct {

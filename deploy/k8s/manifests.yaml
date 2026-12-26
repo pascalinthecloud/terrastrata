@@ -8,7 +8,7 @@
 # These raw manifests are intentionally single-replica (ReadWriteOnce PVC). For
 # multi-replica high availability, use the Helm chart in deploy/helm/terrastrata
 # with replicaCount>1, persistence.enabled=false and s3.enabled=true (see the
-# "High availability" section in README.md) — it adds a PodDisruptionBudget and
+# high-availability guide in docs/) — it adds a PodDisruptionBudget and
 # pod anti-affinity that are awkward to maintain by hand here.
 ---
 apiVersion: v1
@@ -17,6 +17,8 @@ metadata:
   name: tf-mirror
   labels:
     app.kubernetes.io/name: terrastrata
+    # Everything below meets the strictest Pod Security Standard; hold it to that.
+    pod-security.kubernetes.io/enforce: restricted
 ---
 # Durable cache credentials (optional). Replace the values, or delete this Secret
 # and the S3 env block below to run local-cache-only.
@@ -67,6 +69,9 @@ spec:
         prometheus.io/port: "8080"
         prometheus.io/path: "/metrics"
     spec:
+      automountServiceAccountToken: false # never talks to the Kubernetes API
+      # SHUTDOWN_TIMEOUT plus some slack before the kubelet kills it.
+      terminationGracePeriodSeconds: 55
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -92,6 +97,8 @@ spec:
               value: "info"
             - name: INDEX_TTL # versions-index freshness window; "0" disables expiry
               value: "10m"
+            - name: SHUTDOWN_TIMEOUT # to finish downloads and pending S3 uploads
+              value: "50s"
             # Bound the cache below the PVC size so the volume never fills (LRU eviction).
             - name: CACHE_MAX_BYTES
               value: "18GB"
@@ -176,6 +183,30 @@ spec:
       port: 80
       targetPort: http
   type: ClusterIP
+# ---
+# Example NetworkPolicy. Terraform's mirror client cannot authenticate, so who can
+# reach the port is the access control that counts. Mirror and /metrics share it:
+# list Prometheus as well as the ingress controller.
+# apiVersion: networking.k8s.io/v1
+# kind: NetworkPolicy
+# metadata:
+#   name: terrastrata
+#   namespace: tf-mirror
+# spec:
+#   podSelector:
+#     matchLabels:
+#       app.kubernetes.io/name: terrastrata
+#   policyTypes: [Ingress]
+#   ingress:
+#     - from:
+#         - namespaceSelector:
+#             matchLabels:
+#               kubernetes.io/metadata.name: ingress-nginx
+#         - namespaceSelector:
+#             matchLabels:
+#               kubernetes.io/metadata.name: monitoring
+#       ports:
+#         - port: http
 # ---
 # Example Ingress (terminate TLS here; terrastrata serves plain HTTP):
 # apiVersion: networking.k8s.io/v1

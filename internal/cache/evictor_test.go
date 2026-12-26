@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -98,7 +99,7 @@ func countFiles(t *testing.T, root string) int {
 
 func TestEvictorExcludesStagingAndTemp(t *testing.T) {
 	root := t.TempDir()
-	old := time.Now().Add(-time.Hour)
+	old := time.Now().Add(-orphanAge / 2) // older than keep, but a plausible live write
 	// Staging file and an in-progress temp file should be ignored entirely.
 	staged := writeSized(t, root, ".staging/zip-123", 1000, old)
 	tmp := writeSized(t, root, "a/.tmp-456", 1000, old)
@@ -138,4 +139,86 @@ func TestEvictorRunStopsOnContextCancel(t *testing.T) {
 
 func filepathName(i int) string {
 	return "registry.terraform.io/ns/type/file" + string(rune('0'+i)) + ".bin"
+}
+
+// A process killed mid-download leaves its temp files behind. They count towards
+// no budget, so nothing else would ever reclaim the space.
+func TestEvictorRemovesCrashOrphans(t *testing.T) {
+	root := t.TempDir()
+	old := time.Now().Add(-2 * orphanAge)
+	staged := writeSized(t, root, ".staging/blob-1", 10, old)
+	tmp := writeSized(t, root, "a/.tmp-1", 10, old)
+	keep := writeSized(t, root, "a/index.json", 10, old)
+
+	NewEvictor(root, 0, nil, discardLogger()).sweep() // housekeeping runs without a budget too
+
+	for _, gone := range []string{staged, tmp} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Errorf("orphan %s still exists", gone)
+		}
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Errorf("a cached object was removed: %v", err)
+	}
+}
+
+// An ext4 volume has a root-only lost+found directory at its top. Tripping over
+// it must not switch eviction off.
+func TestEvictorSkipsUnreadableDirectories(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read everything")
+	}
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "lost+found"), 0); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 5 {
+		writeSized(t, root, filepathName(i), 100, time.Now().Add(-time.Minute))
+	}
+	m := &recEvictMetrics{}
+	NewEvictor(root, 100, m, discardLogger()).sweep()
+	if m.evictedFiles == 0 {
+		t.Error("nothing was evicted")
+	}
+}
+
+// Waiting for the next interval would let a burst of downloads fill the volume.
+func TestEvictorSweepsWhenWritesCrossTheBudget(t *testing.T) {
+	root := t.TempDir()
+	e := NewEvictor(root, 250, nil, discardLogger())
+	e.interval = time.Hour
+	c, err := NewLocal(root, WithAccessTracking(), WithWriteObserver(e.Grew))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { e.Run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+
+	for i := range 5 {
+		if err := c.Put(ctx, filepathName(i), strings.NewReader(strings.Repeat("x", 100))); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for countFiles(t, root) > 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d files remain, want the budget enforced without waiting an hour", countFiles(t, root))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// Sweeps are minutes apart; the gauge should not be that far behind.
+func TestEvictorReportsGrowthBetweenSweeps(t *testing.T) {
+	root := t.TempDir()
+	writeSized(t, root, "a", 100, time.Now())
+	m := &recEvictMetrics{}
+	e := NewEvictor(root, 0, m, discardLogger())
+	e.sweep()
+	e.Grew(50)
+	if m.lastSize != 150 {
+		t.Errorf("size = %d after a write, want 150", m.lastSize)
+	}
 }

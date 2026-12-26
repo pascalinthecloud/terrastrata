@@ -12,6 +12,7 @@ package cache
 import (
 	"context"
 	"io"
+	"time"
 )
 
 // Cache is a simple key/value blob store. Implementations must be safe for
@@ -27,7 +28,45 @@ type Cache interface {
 	Get(ctx context.Context, key string) (rc io.ReadCloser, hit bool, err error)
 
 	// Put stores the contents of r under key, overwriting any existing object.
-	// It reads r to EOF. Some implementations (Layered) may persist to slower
-	// backends asynchronously.
+	// It reads r to EOF; if r fails before that, nothing may be stored. Some
+	// implementations (Layered) persist to slower backends asynchronously.
 	Put(ctx context.Context, key string, r io.Reader) error
 }
+
+// Layer, operation and result labels passed to Metrics.
+const (
+	LayerLocal   = "local"
+	LayerDurable = "durable"
+
+	OpGet = "get"
+	OpPut = "put"
+
+	ResultHit   = "hit"
+	ResultMiss  = "miss"
+	ResultOK    = "ok"
+	ResultError = "error"
+)
+
+// Metrics records what the individual layers do. The request-level hit ratio is
+// recorded elsewhere; this is what tells a slow or failing layer apart from a
+// cold one.
+type Metrics interface {
+	// CacheOperation records one operation against one layer.
+	CacheOperation(layer, op, result string, d time.Duration)
+	// PendingUploads reports how many durable uploads are queued or running.
+	PendingUploads(n int)
+	// IntegrityFailure records an object rejected by the verifier.
+	IntegrityFailure()
+}
+
+// NopMetrics is a no-op Metrics.
+type NopMetrics struct{}
+
+// CacheOperation implements Metrics and does nothing.
+func (NopMetrics) CacheOperation(string, string, string, time.Duration) {}
+
+// PendingUploads implements Metrics and does nothing.
+func (NopMetrics) PendingUploads(int) {}
+
+// IntegrityFailure implements Metrics and does nothing.
+func (NopMetrics) IntegrityFailure() {}

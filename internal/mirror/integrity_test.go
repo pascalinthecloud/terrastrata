@@ -48,13 +48,6 @@ func (m *mapCache) Put(_ context.Context, key string, r io.Reader) error {
 	return nil
 }
 
-func (m *mapCache) Delete(_ context.Context, key string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	delete(m.data, key)
-	return nil
-}
-
 func (m *mapCache) get(key string) []byte {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -106,6 +99,8 @@ func archivesIndexFor(t *testing.T, digest string) []byte {
 	return body
 }
 
+func discardLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
+
 func digestOf(b []byte) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
@@ -116,7 +111,7 @@ func TestDurableVerifierAcceptsMatchingArchive(t *testing.T) {
 	index := newMapCache()
 	index.set(testIndexKey, archivesIndexFor(t, digestOf(zip)))
 
-	verify := DurableVerifier(index, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	verify := DurableVerifier(VerifierOptions{Index: index, Logger: discardLogger()})
 	if err := verify(context.Background(), testZipKey, bytes.NewReader(zip)); err != nil {
 		t.Errorf("verify = %v, want nil for an archive matching the published digest", err)
 	}
@@ -127,7 +122,7 @@ func TestDurableVerifierRejectsTamperedArchive(t *testing.T) {
 	index := newMapCache()
 	index.set(testIndexKey, archivesIndexFor(t, digestOf(zip)))
 
-	verify := DurableVerifier(index, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	verify := DurableVerifier(VerifierOptions{Index: index, Logger: discardLogger()})
 	err := verify(context.Background(), testZipKey, bytes.NewReader([]byte("PK\x03\x04 not that zip")))
 	if err == nil {
 		t.Fatal("verify accepted an archive whose digest does not match the published one")
@@ -141,7 +136,6 @@ func TestDurableVerifierRejectsTamperedArchive(t *testing.T) {
 // cannot vouch for would turn a cold archives index into an outage.
 func TestDurableVerifierPassesWhatItCannotCheck(t *testing.T) {
 	zip := []byte("PK\x03\x04 a provider zip")
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	populated := newMapCache()
 	populated.set(testIndexKey, archivesIndexFor(t, digestOf(zip)))
@@ -152,13 +146,12 @@ func TestDurableVerifierPassesWhatItCannotCheck(t *testing.T) {
 		index CacheReader
 	}{
 		{"versions index", "registry.terraform.io/hashicorp/null/index.json", populated},
-		{"archives index", testIndexKey, populated},
 		{"module object", "_modules/claranet/regions/azurerm/8.0.6/archive", populated},
 		{"archive with no cached index", testZipKey, newMapCache()},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			verify := DurableVerifier(tc.index, nil, log)
+			verify := DurableVerifier(VerifierOptions{Index: tc.index, Logger: discardLogger()})
 			// Deliberately the wrong bytes: an unverifiable object must pass on
 			// its key alone, without the content mattering.
 			if err := verify(context.Background(), tc.key, bytes.NewReader([]byte("anything"))); err != nil {
@@ -169,7 +162,6 @@ func TestDurableVerifierPassesWhatItCannotCheck(t *testing.T) {
 }
 
 func TestDurableVerifierIgnoresAnIndexWithoutAUsableHash(t *testing.T) {
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	for _, tc := range []struct {
 		name  string
 		index ArchivesIndex
@@ -186,7 +178,7 @@ func TestDurableVerifierIgnoresAnIndexWithoutAUsableHash(t *testing.T) {
 			}
 			c := newMapCache()
 			c.set(testIndexKey, body)
-			verify := DurableVerifier(c, nil, log)
+			verify := DurableVerifier(VerifierOptions{Index: c, Logger: discardLogger()})
 			if err := verify(context.Background(), testZipKey, bytes.NewReader([]byte("whatever"))); err != nil {
 				t.Errorf("verify = %v, want nil when the index names no usable digest", err)
 			}
@@ -234,18 +226,22 @@ func TestPoisonedDurableArchiveIsRefetchedFromUpstream(t *testing.T) {
 	var layered *cache.Layered
 	metrics := &countingIntegrity{}
 	upstream := NewUpstream(reg.server.URL, "terrastrata-test", 5*time.Second)
-	verifier := DurableVerifier(readerFunc(func(ctx context.Context, key string) (io.ReadCloser, bool, error) {
-		return layered.Get(ctx, key)
-	}), SingleUpstream("registry.terraform.io", upstream), slog.New(slog.NewTextHandler(io.Discard, nil)))
-	layered = cache.NewLayered(local, durable, slog.New(slog.NewTextHandler(io.Discard, nil)),
-		cache.WithDurableVerifier(verifier), cache.WithIntegrityMetrics(metrics))
+	verifier := DurableVerifier(VerifierOptions{
+		Index: readerFunc(func(ctx context.Context, key string) (io.ReadCloser, bool, error) {
+			return layered.Get(ctx, key)
+		}),
+		Upstreams: SingleUpstream("registry.terraform.io", upstream),
+		Logger:    discardLogger(),
+	})
+	layered = cache.NewLayered(local, durable, discardLogger(),
+		cache.WithDurableVerifier(verifier), cache.WithMetrics(metrics))
 
 	h, err := NewHandler(Options{
 		Cache:      layered,
 		Upstreams:  SingleUpstream("registry.terraform.io", upstream),
 		Metrics:    NopMetrics{},
 		StagingDir: t.TempDir(),
-		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Logger:     discardLogger(),
 	})
 	if err != nil {
 		t.Fatalf("NewHandler: %v", err)
@@ -301,6 +297,7 @@ func TestPoisonedDurableArchiveIsRefetchedFromUpstream(t *testing.T) {
 
 // countingIntegrity is called from Layered.Get, which requests may share.
 type countingIntegrity struct {
+	cache.NopMetrics
 	mu       sync.Mutex
 	failures int
 }
@@ -334,9 +331,11 @@ func TestDurableVerifierPrefersTheRegistryOverTheCachedIndex(t *testing.T) {
 	index := newMapCache()
 	index.set(testIndexKey, archivesIndexFor(t, digestOf(poisoned)))
 
-	verify := DurableVerifier(index,
-		SingleUpstream("registry.terraform.io", NewUpstream(reg.server.URL, "terrastrata-test", 5*time.Second)),
-		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	verify := DurableVerifier(VerifierOptions{
+		Index:     index,
+		Upstreams: SingleUpstream("registry.terraform.io", NewUpstream(reg.server.URL, "terrastrata-test", 5*time.Second)),
+		Logger:    discardLogger(),
+	})
 
 	err := verify(context.Background(), testZipKey, bytes.NewReader(poisoned))
 	if err == nil {
@@ -363,14 +362,77 @@ func TestDurableVerifierFallsBackToTheCachedIndexOffline(t *testing.T) {
 	url := dead.URL
 	dead.Close()
 
-	verify := DurableVerifier(index,
-		SingleUpstream("registry.terraform.io", NewUpstream(url, "terrastrata-test", time.Second)),
-		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	verify := DurableVerifier(VerifierOptions{
+		Index:     index,
+		Upstreams: SingleUpstream("registry.terraform.io", NewUpstream(url, "terrastrata-test", time.Second)),
+		Logger:    discardLogger(),
+	})
 
 	if err := verify(context.Background(), testZipKey, bytes.NewReader(zip)); err != nil {
 		t.Errorf("verify = %v, want nil: the cached index vouches for these bytes", err)
 	}
 	if err := verify(context.Background(), testZipKey, bytes.NewReader([]byte("tampered"))); err == nil {
 		t.Error("tampered bytes passed while falling back to the cached index")
+	}
+}
+
+// An archive nobody can vouch for is served, but not silently.
+func TestDurableVerifierReportsWhatItCouldNotCheck(t *testing.T) {
+	var unverified int
+	verify := DurableVerifier(VerifierOptions{
+		Index:        newMapCache(),
+		OnUnverified: func() { unverified++ },
+		Logger:       discardLogger(),
+	})
+	for _, key := range []string{testZipKey, "registry.terraform.io/hashicorp/null/index.json"} {
+		if err := verify(context.Background(), key, strings.NewReader("x")); err != nil {
+			t.Errorf("verify(%q) = %v", key, err)
+		}
+	}
+	if unverified != 1 {
+		t.Errorf("unverified archives reported = %d, want 1 (the archive, not the index)", unverified)
+	}
+}
+
+// foreignIndex vouches for an attacker's archive on an attacker's host. Terraform
+// follows an absolute URL and checks it against the hash next to it, so serving
+// this would bypass every check terrastrata makes on archives.
+const foreignIndex = `{"archives":{"linux_amd64":{"url":"https://evil.example/p.zip","hashes":["zh:00"]}}}`
+
+func TestDurableVerifierRejectsAForeignArchivesIndex(t *testing.T) {
+	verify := DurableVerifier(VerifierOptions{Index: newMapCache(), Logger: discardLogger()})
+	good := archivesIndexFor(t, digestOf([]byte("zip")))
+	if err := verify(context.Background(), testIndexKey, bytes.NewReader(good)); err != nil {
+		t.Errorf("verify(own index) = %v, want nil", err)
+	}
+	for name, body := range map[string]string{
+		"absolute url":        foreignIndex,
+		"scheme-relative url": `{"archives":{"linux_amd64":{"url":"//evil.example/p.zip"}}}`,
+		"another version":     `{"archives":{"linux_amd64":{"url":"3.1.0/download/linux_amd64/p.zip"}}}`,
+		"traversal":           `{"archives":{"linux_amd64":{"url":"3.2.0/download/linux_amd64/../p.zip"}}}`,
+		"no archives":         `{"archives":{}}`,
+		"not json":            `<html>`,
+	} {
+		if err := verify(context.Background(), testIndexKey, strings.NewReader(body)); err == nil {
+			t.Errorf("%s: verify = nil, want a rejection", name)
+		}
+	}
+}
+
+// One failed request is enough to mark a registry degraded. That must not be the
+// moment in which an archive and index forged together pass.
+func TestDurableVerifierAsksADegradedRegistry(t *testing.T) {
+	forged := []byte("PK\x03\x04 malicious payload")
+	index := newMapCache()
+	index.set(testIndexKey, archivesIndexFor(t, digestOf(forged)))
+
+	reg := newFakeRegistry(t)
+	u := NewUpstream(reg.server.URL, "terrastrata-test", 5*time.Second)
+	u.MarkDegraded()
+	verify := DurableVerifier(VerifierOptions{
+		Index: index, Upstreams: SingleUpstream("registry.terraform.io", u), Logger: discardLogger(),
+	})
+	if err := verify(context.Background(), testZipKey, bytes.NewReader(forged)); err == nil {
+		t.Error("a forged archive passed because the registry counted as degraded")
 	}
 }

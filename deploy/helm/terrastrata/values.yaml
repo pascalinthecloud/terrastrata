@@ -46,6 +46,17 @@ config:
   # the 20Gi default PVC). Empty/"0" disables eviction (unbounded growth).
   cacheMaxBytes: "18GB"
 
+# Graceful shutdown. The pod's terminationGracePeriodSeconds is derived from these
+# (delay + timeout + 5s), so the kubelet never cuts a shutdown short.
+shutdown:
+  # Seconds to keep serving after SIGTERM, until load balancers have noticed that
+  # the pod is going. Empty picks 5 when another pod takes over (rolling updates)
+  # and 0 when none does (a ReadWriteOnce volume).
+  delaySeconds: ""
+  # Seconds to finish running downloads and pending S3 uploads. An upper bound:
+  # with nothing left to do the pod exits right away.
+  timeoutSeconds: 50
+
 # Optional Terraform module registry (off by default).
 #
 # Unlike the provider mirror this is a *registry*, not a mirror: Terraform has no
@@ -103,6 +114,10 @@ persistence:
   storageClass: ""
   accessMode: ReadWriteOnce
   size: 20Gi
+  # Only with enabled: false. Cap on the emptyDir, e.g. 20Gi, so that a runaway
+  # cache gets this pod evicted rather than filling the node's disk. Keep it a few
+  # GB above config.cacheMaxBytes. Empty means no cap.
+  emptyDirSizeLimit: ""
 
 # Optional PodDisruptionBudget — keeps a minimum number of replicas available
 # during voluntary disruptions (node drains, rolling updates). Only meaningful
@@ -126,6 +141,26 @@ ingress:
         - path: /
           pathType: Prefix
   tls: []
+
+# Optional NetworkPolicy. terrastrata has no authentication Terraform's mirror
+# client could use, so who can reach it is the access control that counts. Needs a
+# CNI that enforces policies.
+networkPolicy:
+  enabled: false
+  # Who may connect, as NetworkPolicy peers; at least one is required. Mirror and
+  # /metrics share a port, so list Prometheus as well as the ingress controller:
+  #   from:
+  #     - namespaceSelector:
+  #         matchLabels:
+  #           kubernetes.io/metadata.name: ingress-nginx
+  #     - namespaceSelector:
+  #         matchLabels:
+  #           kubernetes.io/metadata.name: monitoring
+  from: []
+  # Outbound rules, rendered verbatim. Empty leaves egress unrestricted. When set,
+  # allow DNS, the registries, their archive hosts (GitHub, HashiCorp releases and
+  # the CDNs behind them) and S3.
+  egress: []
 
 resources:
   requests:
@@ -168,6 +203,21 @@ serviceMonitor:
   # ServiceMonitors by label:
   #   release: kube-prometheus-stack
   labels: {}
+
+# Alerting rules for the Prometheus operator (monitoring.coreos.com/v1
+# PrometheusRule). They select series by the namespace and service labels that a
+# ServiceMonitor attaches, so enable serviceMonitor too.
+prometheusRule:
+  enabled: false
+  # Extra labels for the PrometheusRule, e.g. when your Prometheus selects rules
+  # by label:
+  #   release: kube-prometheus-stack
+  labels: {}
+  # Extra labels for every alert, e.g. to route them:
+  #   team: platform
+  alertLabels: {}
+  # Names of alerts to leave out, e.g. [TerrastrataServingStale].
+  disabled: []
 
 # The prometheus.io/* annotations below only work with classic annotation-based
 # Prometheus scrape configs; operator-based stacks ignore them (use

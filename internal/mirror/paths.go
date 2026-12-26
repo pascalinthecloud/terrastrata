@@ -1,6 +1,8 @@
 package mirror
 
 import (
+	"strings"
+
 	"github.com/pascalinthecloud/terrastrata/internal/pathsafe"
 )
 
@@ -22,7 +24,13 @@ type Coordinates struct {
 }
 
 // ValidateProvider checks the hostname/namespace/type triple shared by every
-// endpoint.
+// endpoint, and lowercases it.
+//
+// A provider address is case-insensitive and Terraform always sends it in
+// lowercase. The canonical spelling matters because the coordinates become cache
+// keys and a metric label: without it, "Registry.Terraform.io" and every other
+// spelling is its own copy on disk and its own time series, for as many
+// spellings as a client cares to invent.
 func ValidateProvider(hostname, namespace, typ string) (Coordinates, error) {
 	if err := pathsafe.Hostname("hostname", hostname); err != nil {
 		return Coordinates{}, err
@@ -33,7 +41,11 @@ func ValidateProvider(hostname, namespace, typ string) (Coordinates, error) {
 	if err := pathsafe.Name("type", typ); err != nil {
 		return Coordinates{}, err
 	}
-	return Coordinates{Hostname: hostname, Namespace: namespace, Type: typ}, nil
+	return Coordinates{
+		Hostname:  strings.ToLower(hostname),
+		Namespace: strings.ToLower(namespace),
+		Type:      strings.ToLower(typ),
+	}, nil
 }
 
 // withVersion validates and attaches a version to the coordinates.

@@ -12,15 +12,17 @@ an inconsistent combination fails immediately rather than at the first request.
 |---|---|---|
 | `LISTEN_ADDR` | `:8080` | Address and port to listen on |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error`. Anything else is an error, not a silent fallback |
-| `AUTH_TOKEN` | _(empty)_ | Bearer token required on mirror and registry endpoints. Empty disables auth. `/health` and `/metrics` are always open |
+| `AUTH_TOKEN` | _(empty)_ | Bearer token required on mirror and registry endpoints. Empty disables auth. Whitespace around it, such as the trailing newline of a file, is an error: no client could ever match it. `/health` and `/metrics` are always open |
+| `SHUTDOWN_DELAY` | `0` | How long to keep serving after `SIGTERM` (Go duration), so that load balancers notice the instance is going before it stops accepting connections. The Helm chart sets 5s when another pod takes over |
+| `SHUTDOWN_TIMEOUT` | `25s` | How long to then finish running downloads and pending S3 uploads. Whatever is left is cut off, reported in the logs, and makes the process exit with status 1. On Kubernetes, `terminationGracePeriodSeconds` has to exceed the sum of the two |
 
 ## Cache
 
 | Variable | Default | Description |
 |---|---|---|
 | `CACHE_DIR` | `/cache` | Local filesystem cache root. Must be writable — the container root filesystem is read-only |
-| `CACHE_MAX_BYTES` | _(empty)_ | Size budget for the local cache: `20GB`, `512Mi`, or a raw byte count. Over budget, least-recently-used files are evicted to ~90% of it. Empty or `0` means unbounded |
-| `INDEX_TTL` | `10m` | How long a cached **versions index** is served before revalidation (Go duration). `0` disables expiry. Archives and zips are immutable per version and never expire |
+| `CACHE_MAX_BYTES` | _(empty)_ | Size budget for the local cache: `20GB`, `512Mi`, or a raw byte count. Over budget, least-recently-used files are evicted to ~90% of it. Eviction runs right after the write that crosses the budget, so leave the volume a few GB of headroom above it. Empty or `0` means unbounded |
+| `INDEX_TTL` | `10m` | How long a cached **versions index** is served before revalidation (Go duration). `0` disables expiry. An expired one is still served when upstream fails or takes longer than 5 seconds. Archives and zips are immutable per version and never expire |
 
 ## Upstreams
 
@@ -28,6 +30,10 @@ an inconsistent combination fails immediately rather than at the first request.
 |---|---|---|
 | `UPSTREAM_BASE` | `https://registry.terraform.io` | Upstream registry base URL. Accepts a comma-separated list to [mirror several registries](/terrastrata/guides/multiple-registries/); each entry is a URL, or `hostname=url` when the served hostname differs from the upstream's |
 | `MIRROR_HOSTNAME` | _(host of the first `UPSTREAM_BASE` entry)_ | The `{hostname}` path segment this mirror answers for. Requests for any other hostname get a 404. With several upstreams it overrides the **first** entry only — use `hostname=url` for the rest |
+
+A URL may carry credentials (`https://user:password@nexus.corp/...`). They are sent
+to that registry only, never to a host it redirects to, and are kept out of logs.
+An `https` upstream is never followed to an `http` address.
 
 A hostname that is not configured is refused rather than proxied. That is
 deliberate: forwarding an unknown hostname would cache one registry's content

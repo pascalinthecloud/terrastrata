@@ -7,6 +7,112 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+A review of the whole code base for security, reliability and observability.
+
+### Upgrade notes
+
+- An `AUTH_TOKEN` with whitespace around it, typically the trailing newline of a
+  file, now fails at startup. It could never match a request before, so every
+  client was getting a 401.
+- `terrastrata_http_requests_total` can carry the codes `499` and `aborted`, and
+  the outcome labels of `terrastrata_versions_index_total` and
+  `terrastrata_module_downloads_total` gained `not_found` and `canceled`. Both used
+  to be counted as `error`.
+- Successful requests to `/health` and `/metrics` are logged at `debug`.
+- Helm chart: `terminationGracePeriodSeconds` is now 55 or 60 seconds (an idle pod
+  still exits at once), the service account token is no longer mounted, and
+  replicas sharing a `ReadWriteMany` volume update one after the other instead of
+  all at once.
+- Shutdown may take up to 25 seconds instead of 15 (`SHUTDOWN_TIMEOUT`), and exits
+  with status 1 if work had to be abandoned.
+
+### Security
+
+- **Objects from S3 are verified before they become visible.** An archive was
+  first copied into the local cache and checked there, so a concurrent request
+  could be served a tampered one, and with a full or read-only volume the check
+  did not happen at all.
+- **Archives indexes from S3 are checked too.** Whoever could write to the bucket
+  could point Terraform at a download server of their own, with hashes to match.
+- **https upstreams are no longer followed to http.** Only the first URL was
+  checked, not where it redirected to. For module archives, which have no
+  checksums, that left nothing to detect a manipulated download.
+- **Module archives: symlink chains can no longer escape.** Each link of a chain
+  looked harmless by itself; together they led out of the module directory. Hard
+  links to a symlink, device nodes and FIFOs are refused, setuid bits dropped.
+- **Module archives: the unpacked size is capped** at 1 GiB and 100,000 entries. A
+  small archive could expand without limit.
+- Hostname, namespace and type are matched regardless of case, as Terraform does.
+  Every spelling used to get its own cache entries and metric series, which let a
+  client multiply both.
+- Credentials in `UPSTREAM_BASE` and signed download URLs no longer appear in logs
+  or errors. The credentials go to the configured registry only, not to a subdomain
+  or another port it redirects to.
+- Inbound `X-Request-Id` values, header sizes, logged request paths and metadata
+  documents are bounded.
+
+### Fixed
+
+- **A panic while fetching no longer ends the process.** It was raised outside the
+  request that caused it, where the recovery middleware could not catch it.
+- **A stalled download no longer blocks a provider for good.** Later requests for
+  the same file waited for the first one, which had no time limit once the
+  response had started.
+- **An outage no longer adds a minute to every request.** A cached version list is
+  served after 5 seconds without an answer, and right away for 30 seconds after a
+  failure, while it is refreshed in the background.
+- **Pending S3 uploads are finished on shutdown** instead of dropped, no more than
+  four run at a time, and S3 requests time out. A file evicted while its upload is
+  waiting is still uploaded.
+- An empty reply from the registry (a `200` without any versions) no longer
+  replaces the last good version list. Package metadata without a filename no longer
+  removes a platform from a version for good.
+- A cached file that cannot be read to its end breaks off the response. It used to
+  look complete to the client.
+- Requests for the same file that is missing locally share one download from S3.
+- Module archives are checked against their gzip checksum, so a damaged download
+  is not cached.
+- A module whose source URL has expired is resolved again instead of failing until
+  someone clears the cache.
+- A private module registry that fails to answer service discovery leads to a 502
+  and a retry after 15 seconds, no longer to a 404 for modules that exist. One that
+  refuses discovery is taken to use the default path.
+- Modules that cannot be cached are reported as `X-Cache: BYPASS`, as documented.
+- Eviction works on volumes with a directory it may not read (`lost+found`), starts
+  as soon as the budget is crossed rather than up to 5 minutes later, and temp
+  files left by a crash are cleaned up.
+- A cached version list with a timestamp in the future is no longer fresh forever.
+- `CACHE_MAX_BYTES` rejects values such as `NaN` and `Inf`.
+- Pre-warming warns about a requested platform that a version is not published for.
+- Helm chart: the install notes no longer suggest an `http://` mirror URL, which
+  Terraform refuses; `config.listenAddr` with another port works; a
+  `ReadWriteOncePod` volume is treated like `ReadWriteOnce`.
+- Grafana dashboard: the cache hit ratio was far too low below one lookup per
+  second, and two series of the memory panel shared one ID.
+
+### Added
+
+- **Metrics for upstream requests** (by registry, operation and outcome, with
+  latency and bytes), **for each cache layer** (operations, latency, pending
+  uploads, budget), for archives served unverified, module version lists, requests
+  in flight, bytes served, and the running build. All are in the
+  [metrics reference](https://pascalinthecloud.github.io/terrastrata/reference/metrics/)
+  and on the dashboard.
+- **`request_id` on every log line a request causes**, including those about its
+  upstream fetch and S3 upload. The access log gained route, cache status, user
+  agent and `X-Forwarded-For`.
+- `SHUTDOWN_DELAY` and `SHUTDOWN_TIMEOUT`.
+- Helm chart: alerting rules (`prometheusRule`), a NetworkPolicy
+  (`networkPolicy`), `shutdown`, and `persistence.emptyDirSizeLimit`.
+
+### Changed
+
+- The provider mirror and the module registry share one implementation of fetching,
+  coalescing, caching and serving (`internal/fetch`, `internal/flight`,
+  `internal/iox`, `internal/pullthrough`). Each had its own copy, with the same
+  defects in both.
+- Quick upstream failures (refused connections, 5xx, 429) are retried twice.
+
 ## [0.6.0] - 2026-12-20
 
 ### Added

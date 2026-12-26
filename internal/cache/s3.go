@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
@@ -14,7 +15,20 @@ import (
 	"github.com/aws/smithy-go"
 
 	"github.com/pascalinthecloud/terrastrata/internal/config"
+	"github.com/pascalinthecloud/terrastrata/internal/iox"
 )
+
+const (
+	// s3FirstByte bounds the wait for a GET to start answering, SDK retries
+	// included. The SDK has no such limit of its own, and the bucket is an
+	// optimization: a request must be able to give up on it and go upstream.
+	s3FirstByte = 10 * time.Second
+	// s3Stall bounds silence in the middle of an object.
+	s3Stall = 30 * time.Second
+)
+
+// errS3Timeout reports a bucket that did not start answering in time.
+var errS3Timeout = errors.New("no response from the bucket in time")
 
 // s3API is the subset of the AWS S3 client terrastrata uses. Defining it as an
 // interface keeps the S3 backend unit-testable with a fake.
@@ -29,6 +43,8 @@ type S3 struct {
 	client s3API
 	bucket string
 	prefix string
+
+	firstByte time.Duration // see s3FirstByte
 }
 
 // NewS3 builds an S3 cache from configuration. Static credentials are used when
@@ -51,9 +67,10 @@ func NewS3(ctx context.Context, cfg config.S3Config) (*S3, error) {
 		opts.UsePathStyle = true
 	}
 	return &S3{
-		client: s3.New(opts),
-		bucket: cfg.Bucket,
-		prefix: strings.Trim(cfg.Prefix, "/"),
+		client:    s3.New(opts),
+		bucket:    cfg.Bucket,
+		prefix:    strings.Trim(cfg.Prefix, "/"),
+		firstByte: s3FirstByte,
 	}, nil
 }
 
@@ -67,17 +84,24 @@ func (s *S3) objectKey(key string) string {
 
 // Get implements Cache. A missing object yields hit == false and a nil error.
 func (s *S3) Get(ctx context.Context, key string) (io.ReadCloser, bool, error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	firstByte := time.AfterFunc(s.firstByte, func() { cancel(errS3Timeout) })
 	out, err := s.client.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(s.bucket),
 		Key:    aws.String(s.objectKey(key)),
 	})
+	firstByte.Stop()
 	if err != nil {
+		defer cancel(nil)
 		if isNotFound(err) {
 			return nil, false, nil
 		}
+		if errors.Is(context.Cause(ctx), errS3Timeout) {
+			err = errS3Timeout
+		}
 		return nil, false, fmt.Errorf("cache: s3 get %q: %w", key, err)
 	}
-	return out.Body, true, nil
+	return iox.NewStallReader(ctx, cancel, out.Body, s3Stall), true, nil
 }
 
 // Put implements Cache, uploading the object under the prefixed key. When r is

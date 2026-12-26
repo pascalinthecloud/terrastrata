@@ -133,7 +133,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       # The CRDs-catalog schema location lets kubeconform validate CRD-backed
-      # resources (ServiceMonitor) alongside the builtin schemas.
+      # resources (ServiceMonitor, PrometheusRule) alongside the builtin schemas.
       KUBECONFORM: >-
         go run github.com/yannh/kubeconform/cmd/kubeconform@v0.8.0
         -strict -summary
@@ -150,7 +150,7 @@ jobs:
         run: |
           helm template t deploy/helm/terrastrata \
             | eval $KUBECONFORM
-      - name: Validate HA render (S3-backed, PDB, ingress, ServiceMonitor)
+      - name: Validate HA render (S3-backed, everything optional enabled)
         run: |
           helm template t deploy/helm/terrastrata \
             --set replicaCount=3 \
@@ -160,11 +160,24 @@ jobs:
             --set ingress.enabled=true \
             --set serviceMonitor.enabled=true \
             --set serviceMonitor.labels.release=monitoring \
+            --set prometheusRule.enabled=true \
+            --set prometheusRule.alertLabels.team=platform \
+            --set networkPolicy.enabled=true \
+            --set 'networkPolicy.from[0].namespaceSelector.matchLabels.kubernetes\.io/metadata\.name=ingress-nginx' \
+            --set 'networkPolicy.egress[0].ports[0].port=443' \
+            --set persistence.emptyDirSizeLimit=20Gi \
+            --set config.listenAddr=:9090 \
             | eval $KUBECONFORM
       - name: Multi-replica RWO guard must fail
         run: |
           if helm template t deploy/helm/terrastrata --set replicaCount=2 >/dev/null 2>&1; then
             echo "expected render failure for replicaCount>1 with a RWO PVC" >&2
+            exit 1
+          fi
+      - name: NetworkPolicy without peers must fail
+        run: |
+          if helm template t deploy/helm/terrastrata --set networkPolicy.enabled=true >/dev/null 2>&1; then
+            echo "expected render failure for a NetworkPolicy that would admit everyone" >&2
             exit 1
           fi
       - name: Validate raw manifests

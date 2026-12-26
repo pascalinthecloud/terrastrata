@@ -74,7 +74,8 @@ SHA rather than a mutable tag.
 - **Archives read back from S3 are re-verified.** The durable layer is shared,
   outlives every replica, and is writable by anything holding the bucket
   credentials, so it is the one cache input terrastrata did not produce itself.
-  An archive arriving from it is re-hashed and compared against the registry's
+  An archive arriving from it is re-hashed, before anything else can see it, and
+  compared against the registry's
   published digest (asked for over the network, so it is beyond the reach of
   bucket credentials); if the registry is unreachable, against the `zh:` digest in
   our own cached archives index. A mismatch is reported as a **cache miss**, not an
@@ -83,13 +84,24 @@ SHA rather than a mutable tag.
   `terrastrata_cache_integrity_failures_total` counts these, and any non-zero
   value deserves investigation. An object neither source can vouch for is served
   rather than refused — refusing what cannot be checked would turn a registry
-  outage into an outage here.
+  outage into an outage here — and counted in
+  `terrastrata_cache_unverified_archives_total`.
+- **Archives indexes read back from S3 may only point at this mirror.** The index
+  tells Terraform where to download from and which hashes to expect, so a rewritten
+  one could send clients to somebody else's server. One that names any other
+  location is rejected and refetched like a bad archive.
+- **Version lists read back from S3 are not checked.** Nothing published vouches for
+  them. Whoever can write to the bucket can hide versions until `INDEX_TTL` has
+  passed, but cannot slip in an archive this way.
 - **Requested filenames** must match what the registry publishes, so a client
   cannot cause an archive to be cached under a name of its choosing.
 - **Module archives** cannot be checksum-verified — the protocol publishes none —
   but their entry names and link targets are validated so a malicious module
-  cannot escape its extraction directory. See
+  cannot escape its extraction directory, and their size is capped both packed and
+  unpacked. See
   [module registry](/terrastrata/guides/module-registry/).
+- **Redirects** are followed over https only, so a registry or CDN cannot move a
+  download onto a connection someone else can rewrite.
 - **Foreign hostnames** are refused rather than proxied, so no upstream's content
   can be cached under another's keys.
 
