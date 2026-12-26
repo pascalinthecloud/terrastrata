@@ -222,6 +222,34 @@ func TestRepackStripRootRejectsBadArchives(t *testing.T) {
 			want: "replaces a directory",
 		},
 		{
+			// As "h" the link's target would resolve from the top level, and lead
+			// out of the tree.
+			name: "hard link to a symlink",
+			entries: []tarEntry{
+				{name: "repo-abc/a/b/l", typeflag: tar.TypeSymlink, linkname: "../../x"},
+				{name: "repo-abc/h", typeflag: tar.TypeLink, linkname: "repo-abc/a/b/l"},
+			},
+			want: "hard link targets the symlink",
+		},
+		{
+			name: "hard link to a later symlink",
+			entries: []tarEntry{
+				{name: "repo-abc/h", typeflag: tar.TypeLink, linkname: "repo-abc/a/b/l"},
+				{name: "repo-abc/a/b/l", typeflag: tar.TypeSymlink, linkname: "../../x"},
+			},
+			want: "hard link targets the symlink",
+		},
+		{
+			// "d/l" is "a/b", so this is the first case by a detour.
+			name: "hard link through a symlink",
+			entries: []tarEntry{
+				{name: "repo-abc/a/b/l", typeflag: tar.TypeSymlink, linkname: "../../x"},
+				{name: "repo-abc/d/l", typeflag: tar.TypeSymlink, linkname: "../a/b"},
+				{name: "repo-abc/h", typeflag: tar.TypeLink, linkname: "repo-abc/d/l/l"},
+			},
+			want: "beneath the symlink",
+		},
+		{
 			name:    "device node",
 			entries: []tarEntry{{name: "repo-abc/null", typeflag: tar.TypeChar}},
 			want:    "unsupported type",

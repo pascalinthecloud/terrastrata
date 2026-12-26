@@ -117,6 +117,12 @@ func repackStripRoot(w io.Writer, r io.Reader, maxUnpacked int64) error {
 			return err
 		}
 
+		if hdr.Typeflag == tar.TypeLink {
+			if err := tree.addHardLink(hdr.Linkname); err != nil {
+				return err
+			}
+		}
+
 		hdr.Name = rest
 		hdr.Mode &= 0o777 // no setuid, setgid or sticky bits
 		if err := tw.WriteHeader(hdr); err != nil {
@@ -157,14 +163,17 @@ func repackStripRoot(w io.Writer, r io.Reader, maxUnpacked int64) error {
 // Every other check here is lexical, comparing paths as strings. That is only
 // sound while a path means what it says: once "d" is a symlink, "d/../x" is no
 // longer "x", and a chain of links that each look harmless walks out of the tree.
-// So no entry may sit beneath a symlink. git cannot produce such an archive.
+// So no entry may sit beneath a symlink. Nor may a hard link lead to one: it would
+// be the same symlink in another place, where its relative target means something
+// else. git cannot produce either.
 type linkTree struct {
 	links map[string]struct{} // symlinks seen
 	dirs  map[string]struct{} // every parent directory of an entry seen
+	hard  map[string]struct{} // every hard link target seen
 }
 
 func newLinkTree() *linkTree {
-	return &linkTree{links: map[string]struct{}{}, dirs: map[string]struct{}{}}
+	return &linkTree{links: map[string]struct{}{}, dirs: map[string]struct{}{}, hard: map[string]struct{}{}}
 }
 
 // add records an entry, whichever of link and contents comes first.
@@ -185,9 +194,22 @@ func (t *linkTree) add(name string, symlink bool) error {
 		if _, ok := t.dirs[name]; ok {
 			return fmt.Errorf("modules: archive symlink %q replaces a directory", name)
 		}
+		if _, ok := t.hard[name]; ok {
+			return fmt.Errorf("modules: archive hard link targets the symlink %q", name)
+		}
 		t.links[name] = struct{}{}
 	}
 	return nil
+}
+
+// addHardLink records the target of a hard link. It counts as an entry itself, so
+// that it cannot reach a symlink by way of another one either.
+func (t *linkTree) addHardLink(target string) error {
+	if _, ok := t.links[target]; ok {
+		return fmt.Errorf("modules: archive hard link targets the symlink %q", target)
+	}
+	t.hard[target] = struct{}{}
+	return t.add(target, false)
 }
 
 // stripLinkTarget validates (and for hard links rewrites) a link entry's
