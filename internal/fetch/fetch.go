@@ -186,7 +186,31 @@ func (c *Client) checkRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= maxRedirects {
 		return fmt.Errorf("stopped after %d redirects", maxRedirects)
 	}
+	// net/http carries the header along to any subdomain, and to any other port
+	// of the same host. Neither has to be the registry.
+	if !c.isBase(req.URL) {
+		req.Header.Del("Authorization")
+	}
 	return c.checkScheme(req.URL)
+}
+
+// isBase reports whether u has the configured registry's origin.
+func (c *Client) isBase(u *url.URL) bool {
+	return u.Scheme == c.base.Scheme &&
+		strings.EqualFold(u.Hostname(), c.base.Hostname()) &&
+		port(u) == port(c.base)
+}
+
+// port returns u's port, spelled out when it is the scheme's default.
+func port(u *url.URL) string {
+	switch p := u.Port(); {
+	case p != "":
+		return p
+	case u.Scheme == "https":
+		return "443"
+	default:
+		return "80"
+	}
 }
 
 // Document is a metadata response, read whole.
@@ -342,7 +366,7 @@ func (c *Client) do(ctx context.Context, endpoint, accept string) (*http.Respons
 	// Credentials configured in UPSTREAM_BASE go to that origin and nowhere
 	// else. Keeping them off every URL string is what keeps them out of errors,
 	// logs, cached documents, and the sources handed to clients.
-	if c.user != nil && u.User == nil && u.Scheme == c.base.Scheme && strings.EqualFold(u.Host, c.base.Host) {
+	if c.user != nil && u.User == nil && c.isBase(u) {
 		password, _ := c.user.Password()
 		req.SetBasicAuth(c.user.Username(), password)
 	}
@@ -367,6 +391,17 @@ func (c *Client) do(ctx context.Context, endpoint, accept string) (*http.Respons
 		code:       resp.StatusCode,
 		retryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
 	}
+}
+
+// IsVerdict reports whether err is the registry's considered answer to a request,
+// a 404 or another refusal, rather than a failure that may be gone next time.
+func IsVerdict(err error) bool {
+	if errors.Is(err, ErrNotFound) {
+		return true
+	}
+	var se *statusError
+	return errors.As(err, &se) && se.code >= 400 && se.code < 500 &&
+		se.code != http.StatusRequestTimeout && se.code != http.StatusTooManyRequests
 }
 
 // retry runs attempt until it succeeds, fails for good, or runs out of tries.
@@ -415,8 +450,12 @@ func retryDelay(err error, attempt int) (time.Duration, bool) {
 }
 
 // recordHealth updates the degraded state from a metadata request's final
-// outcome. Any deliberate answer, a 404 included, proves the registry is up.
+// outcome. Any deliberate answer, a 404 included, proves the registry is up. A
+// request we canceled ourselves says nothing either way.
 func (c *Client) recordHealth(err error) {
+	if errors.Is(err, context.Canceled) {
+		return
+	}
 	switch outcome(err) {
 	case OutcomeTimeout, OutcomeError, OutcomeServerError, OutcomeRateLimited:
 		c.MarkDegraded()

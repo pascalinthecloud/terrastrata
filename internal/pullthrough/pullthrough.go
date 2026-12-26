@@ -21,11 +21,13 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/pascalinthecloud/terrastrata/internal/fetch"
 	"github.com/pascalinthecloud/terrastrata/internal/flight"
 	"github.com/pascalinthecloud/terrastrata/internal/freshness"
+	"github.com/pascalinthecloud/terrastrata/internal/httpx"
 	"github.com/pascalinthecloud/terrastrata/internal/iox"
 )
 
@@ -39,6 +41,10 @@ const (
 	// defaultStaleWait is how long a client waits for a revalidation when there
 	// is a stale copy to serve instead.
 	defaultStaleWait = 5 * time.Second
+
+	// refreshEvery limits how often one index is refetched in the background while
+	// its upstream is degraded.
+	refreshEvery = 30 * time.Second
 
 	// maxClockSkew is how far in the future an index may claim to have been
 	// fetched before it is considered expired. Without the limit, a replica with
@@ -120,6 +126,10 @@ type Store struct {
 	log       *slog.Logger
 	staleWait time.Duration
 	group     flight.Group
+
+	// attempts holds when each cached index was last refetched without success.
+	attemptsMu sync.Mutex
+	attempts   map[string]time.Time
 }
 
 // New builds a Store, creating the staging directory if needed.
@@ -134,6 +144,7 @@ func New(opts Options) (*Store, error) {
 		now:       opts.Now,
 		log:       opts.Logger,
 		staleWait: defaultStaleWait,
+		attempts:  map[string]time.Time{},
 	}
 	if s.onLookup == nil {
 		s.onLookup = func(string, bool) {}
@@ -169,6 +180,10 @@ type Index struct {
 // soon as the refetch fails or staleWait passes, and immediately while the
 // upstream is known to be degraded. A refetch outlives the clients waiting on
 // it, so a slow registry still ends up refreshing the cache.
+//
+// Degraded covers a whole registry, but can be the doing of one broken document in
+// it. So a stale copy served for that reason is refetched in the background, and
+// the other indexes stay current.
 func (s *Store) Revalidate(ctx context.Context, ix Index) (Result, error) {
 	cached, fetchedAt, hit := s.loadIndex(ctx, ix.Key)
 	if hit && s.fresh(fetchedAt, ix.TTL) {
@@ -177,7 +192,20 @@ func (s *Store) Revalidate(ctx context.Context, ix Index) (Result, error) {
 	}
 	stale := Result{Body: cached, Cache: CacheStale, Outcome: OutcomeStale}
 
+	refetch := func(ctx context.Context) ([]byte, error) {
+		body, err := ix.Fetch(ctx)
+		if err != nil {
+			return nil, err
+		}
+		s.storeIndex(ctx, ix.Key, body)
+		s.attempted(ix.Key, false)
+		return body, nil
+	}
+
 	if hit && ix.Health.Degraded() {
+		if s.refreshDue(ix.Key) {
+			s.refresh(ctx, ix.Key, refetch)
+		}
 		s.onLookup(ix.Resource, true)
 		s.log.DebugContext(ctx, "serving stale index, upstream is degraded",
 			"key", ix.Key, "age", s.now().Sub(fetchedAt).Round(time.Second))
@@ -186,18 +214,12 @@ func (s *Store) Revalidate(ctx context.Context, ix Index) (Result, error) {
 
 	wait := ctx
 	if hit {
+		s.attempted(ix.Key, true)
 		var cancel context.CancelFunc
 		wait, cancel = context.WithTimeout(ctx, s.staleWait)
 		defer cancel()
 	}
-	body, led, err := flight.Do(wait, &s.group, ix.Key, func(ctx context.Context) ([]byte, error) {
-		body, err := ix.Fetch(ctx)
-		if err != nil {
-			return nil, err
-		}
-		s.storeIndex(ctx, ix.Key, body)
-		return body, nil
-	})
+	body, led, err := flight.Do(wait, &s.group, ix.Key, refetch)
 
 	if err == nil {
 		s.onLookup(ix.Resource, false)
@@ -225,6 +247,41 @@ func (s *Store) Revalidate(ctx context.Context, ix Index) (Result, error) {
 	}
 	s.onLookup(ix.Resource, false)
 	return Result{Outcome: FailureOutcome(ctx, err)}, err
+}
+
+// refresh runs refetch without waiting for it.
+func (s *Store) refresh(ctx context.Context, key string, refetch func(context.Context) ([]byte, error)) {
+	s.attempted(key, true)
+	// The work is detached from its caller, so one that has already left starts it
+	// all the same.
+	gone, cancel := context.WithCancel(ctx)
+	cancel()
+	_, _, _ = flight.Do(gone, &s.group, key, func(ctx context.Context) ([]byte, error) {
+		body, err := refetch(ctx)
+		if err != nil {
+			s.log.WarnContext(ctx, "background refresh of a stale index failed", "key", key, "err", err)
+		}
+		return body, err
+	})
+}
+
+// refreshDue reports whether key may be refetched in the background again.
+func (s *Store) refreshDue(key string) bool {
+	s.attemptsMu.Lock()
+	defer s.attemptsMu.Unlock()
+	last, ok := s.attempts[key]
+	return !ok || s.now().Sub(last) >= refreshEvery
+}
+
+// attempted notes that a refetch of key has started, or that it is over and done.
+func (s *Store) attempted(key string, started bool) {
+	s.attemptsMu.Lock()
+	defer s.attemptsMu.Unlock()
+	if started {
+		s.attempts[key] = s.now()
+	} else {
+		delete(s.attempts, key)
+	}
 }
 
 // fresh reports whether an index fetched at fetchedAt is within ttl.
@@ -464,7 +521,7 @@ func WriteJSON(w http.ResponseWriter, res Result) {
 
 // Reject refuses a request with status. The reason goes to the log only.
 func (s *Store) Reject(w http.ResponseWriter, r *http.Request, status int, err error) {
-	s.log.WarnContext(r.Context(), "request rejected", "status", status, "path", r.URL.Path, "err", err)
+	s.log.WarnContext(r.Context(), "request rejected", "status", status, "path", httpx.Clip(r.URL.Path), "err", httpx.Clip(err.Error()))
 	http.Error(w, http.StatusText(status), status)
 }
 
@@ -476,17 +533,17 @@ func (s *Store) Fail(w http.ResponseWriter, r *http.Request, err error) {
 	)
 	switch {
 	case r.Context().Err() != nil:
-		s.log.DebugContext(r.Context(), "client went away before a response was ready", "path", r.URL.Path)
+		s.log.DebugContext(r.Context(), "client went away before a response was ready", "path", httpx.Clip(r.URL.Path))
 		w.WriteHeader(StatusClientClosedRequest)
 	case errors.Is(err, fetch.ErrNotFound):
 		s.Reject(w, r, http.StatusNotFound, err)
 	case errors.As(err, &pe):
-		s.log.ErrorContext(r.Context(), "panic recovered", "path", r.URL.Path, "err", pe.Error(), "stack", string(pe.Stack))
+		s.log.ErrorContext(r.Context(), "panic recovered", "path", httpx.Clip(r.URL.Path), "err", httpx.Clip(pe.Error()), "stack", string(pe.Stack))
 		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 	case errors.As(err, &fe):
 		// Our disk, not their registry: a 502 would send whoever is on call to
 		// look in the wrong place.
-		s.log.ErrorContext(r.Context(), "local storage failure", "path", r.URL.Path, "err", err)
+		s.log.ErrorContext(r.Context(), "local storage failure", "path", httpx.Clip(r.URL.Path), "err", httpx.Clip(err.Error()))
 		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 	default:
 		s.Reject(w, r, http.StatusBadGateway, err)

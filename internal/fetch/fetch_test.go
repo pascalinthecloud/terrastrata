@@ -289,3 +289,76 @@ func TestRedact(t *testing.T) {
 		t.Errorf("Redact = %q, want %q", got, want)
 	}
 }
+
+// Assembling an archives index cancels the remaining lookups once one fails, which
+// is no reason to think the registry is down.
+func TestCanceledRequestsSayNothingAboutHealth(t *testing.T) {
+	started := make(chan struct{}, 1)
+	s := serve(t, func(_ http.ResponseWriter, r *http.Request) {
+		started <- struct{}{}
+		<-r.Context().Done()
+	})
+	c := New(s.URL, "test", 5*time.Second)
+	for _, degraded := range []bool{false, true} {
+		if degraded {
+			c.MarkDegraded()
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() { <-started; cancel() }()
+		if _, err := c.GetDocument(ctx, "op", s.URL); !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if c.Degraded() != degraded {
+			t.Errorf("degraded went from %v to %v on a canceled request", degraded, c.Degraded())
+		}
+	}
+}
+
+// net/http forwards an Authorization header to every port of the same host, and to
+// its subdomains.
+func TestCredentialsDoNotFollowARedirect(t *testing.T) {
+	got := make(chan bool, 2)
+	report := func(_ http.ResponseWriter, r *http.Request) {
+		_, _, ok := r.BasicAuth()
+		got <- ok
+	}
+	otherPort := serve(t, report)
+	registry := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/away":
+			http.Redirect(w, r, otherPort.URL, http.StatusFound)
+		case "/within":
+			http.Redirect(w, r, "/target", http.StatusFound)
+		default:
+			report(w, r)
+		}
+	})
+	c := New(strings.Replace(registry.URL, "http://", "http://ci:hunter2@", 1), "test", time.Second)
+	for path, want := range map[string]bool{"/away": false, "/within": true} {
+		if _, err := c.GetDocument(context.Background(), "op", c.Base()+path); err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+		if sent := <-got; sent != want {
+			t.Errorf("%s: credentials sent = %v, want %v", path, sent, want)
+		}
+	}
+}
+
+func TestIsBase(t *testing.T) {
+	c := New("https://ci:pw@corp.example", "test", time.Second)
+	for raw, want := range map[string]bool{
+		"https://corp.example/x":     true,
+		"https://CORP.example:443/x": true,
+		"https://corp.example:8443/": false,
+		"https://cdn.corp.example/":  false,
+		"http://corp.example/":       false,
+	} {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := c.isBase(u); got != want {
+			t.Errorf("isBase(%s) = %v, want %v", raw, got, want)
+		}
+	}
+}

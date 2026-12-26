@@ -263,3 +263,48 @@ func TestMissingModuleOnTheDefaultPathIsNotFound(t *testing.T) {
 		t.Errorf("err = %v, want ErrNotFound", err)
 	}
 }
+
+// Refusing discovery, or advertising something unusable, is an answer too. A 404
+// from the default path then means what it says, now and until the long cooldown
+// is over.
+func TestRefusedDiscoveryIsAVerdict(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		status    int
+		advertise string
+	}{
+		{"unauthorized", http.StatusUnauthorized, ""},
+		{"forbidden", http.StatusForbidden, ""},
+		{"gone", http.StatusGone, ""},
+		{"plaintext api", http.StatusOK, "http://insecure.example/v1/modules/"},
+		{"malformed api", http.StatusOK, "https://bad host/%zz"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := newDiscoveryRegistry(t, "/elsewhere/", tc.advertise)
+			reg.discoveryStatus = tc.status
+			u := NewUpstream(reg.server.URL, "terrastrata-test", 5*time.Second, nil)
+			u.allowHTTP = false
+			for range 2 {
+				if _, err := u.ListVersions(context.Background(), testCoords(t)); !errors.Is(err, ErrNotFound) {
+					t.Errorf("err = %v, want ErrNotFound", err)
+				}
+				u.mu.Lock()
+				u.lastAttempt = u.lastAttempt.Add(-2 * discoveryErrorRetryAfter)
+				u.mu.Unlock()
+			}
+			if n := reg.discoveryHits.Load(); n != 1 {
+				t.Errorf("discovery attempts = %d, want 1", n)
+			}
+		})
+	}
+}
+
+// Being told to slow down is not a refusal.
+func TestRateLimitedDiscoveryIsNotAVerdict(t *testing.T) {
+	reg := newDiscoveryRegistry(t, "/elsewhere/", "")
+	reg.discoveryStatus = http.StatusTooManyRequests
+	u := NewUpstream(reg.server.URL, "terrastrata-test", 5*time.Second, nil)
+	if _, err := u.ListVersions(context.Background(), testCoords(t)); err == nil || errors.Is(err, ErrNotFound) {
+		t.Errorf("err = %v, want a failure that is not ErrNotFound", err)
+	}
+}

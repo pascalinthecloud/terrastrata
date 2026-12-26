@@ -103,8 +103,8 @@ func (u *Upstream) MarkDegraded() { u.client.MarkDegraded() }
 // defaultModulesPath, and discovery is repeated after a cooldown.
 //
 // guessed distinguishes the two reasons for having no answer. A registry that
-// answered but offers no discovery is taken to use the default path. One that
-// could not be asked might keep its API elsewhere, so a 404 from the default path
+// answered but offers no discovery, or refuses it, is taken to use the default
+// path. One that could not be asked might keep its API elsewhere, so a 404 from the default path
 // proves nothing.
 func (u *Upstream) modulesAPI(ctx context.Context) (prefix string, guessed bool) {
 	if prefix, guessed, ok := u.knownAPI(); ok {
@@ -125,7 +125,7 @@ func (u *Upstream) modulesAPI(ctx context.Context) (prefix string, guessed bool)
 		return u.client.Base() + defaultModulesPath, true // the caller left; nothing was learned
 	}
 	u.lastAttempt = time.Now()
-	u.guessing = !errors.Is(err, ErrNotFound) && !errors.Is(err, errNoService)
+	u.guessing = !fetch.IsVerdict(err) && !errors.Is(err, errNoService)
 	u.log.WarnContext(ctx, "module service discovery failed, assuming the default API path",
 		"upstream", u.client.Base(), "path", defaultModulesPath, "err", err)
 	return u.client.Base() + defaultModulesPath, u.guessing
@@ -174,14 +174,14 @@ func (u *Upstream) discoverModulesAPI(ctx context.Context) (string, error) {
 	}
 	ref, err := url.Parse(advertised)
 	if err != nil {
-		return "", fmt.Errorf("modules: parse modules.v1 %q: %w", advertised, err)
+		return "", fmt.Errorf("modules: parse modules.v1 %q: %w (%w)", advertised, err, errNoService)
 	}
 	resolved := base.ResolveReference(ref)
 	// A discovery document must not talk us into a plaintext API when the
 	// upstream itself is https; that would be a downgrade an attacker on the
 	// path could ask for.
 	if resolved.Scheme != "https" && (resolved.Scheme != "http" || !u.allowHTTP) {
-		return "", fmt.Errorf("modules: modules.v1 %q is not https", advertised)
+		return "", fmt.Errorf("modules: modules.v1 %q is not https (%w)", advertised, errNoService)
 	}
 	out := resolved.String()
 	if !strings.HasSuffix(out, "/") {

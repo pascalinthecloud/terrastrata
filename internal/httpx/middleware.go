@@ -124,10 +124,11 @@ func RequestIDFromContext(ctx context.Context) string {
 	return id
 }
 
-// maxLoggedLen bounds a client-supplied string in the access log.
+// maxLoggedLen bounds a client-supplied string in a log line.
 const maxLoggedLen = 512
 
-func clip(s string) string {
+// Clip shortens a string that a client controls, or that quotes one, for logging.
+func Clip(s string) string {
 	if len(s) > maxLoggedLen {
 		return s[:maxLoggedLen] + "…"
 	}
@@ -153,13 +154,13 @@ func Logging(log *slog.Logger, quietPaths ...string) Middleware {
 				}
 				attrs := []slog.Attr{
 					slog.String("method", r.Method),
-					slog.String("path", clip(r.URL.Path)),
+					slog.String("path", Clip(r.URL.Path)),
 					slog.String("route", r.Pattern),
 					slog.Int("status", rec.Status),
 					slog.Int("bytes", rec.Bytes),
 					slog.Duration("duration", time.Since(start)),
 					slog.String("remote", r.RemoteAddr),
-					slog.String("user_agent", clip(r.UserAgent())),
+					slog.String("user_agent", Clip(r.UserAgent())),
 				}
 				if v := rec.Header().Get("X-Cache"); v != "" {
 					attrs = append(attrs, slog.String("cache", v))
@@ -167,7 +168,7 @@ func Logging(log *slog.Logger, quietPaths ...string) Middleware {
 				// Behind an ingress "remote" is always the ingress. This is only as
 				// trustworthy as whatever sets it.
 				if v := r.Header.Get("X-Forwarded-For"); v != "" {
-					attrs = append(attrs, slog.String("forwarded_for", clip(v)))
+					attrs = append(attrs, slog.String("forwarded_for", Clip(v)))
 				}
 				if !completed {
 					attrs = append(attrs, slog.Bool("aborted", true))
@@ -201,7 +202,7 @@ func Recovery(log *slog.Logger) Middleware {
 				}
 				log.ErrorContext(r.Context(), "panic recovered",
 					"err", v,
-					"path", clip(r.URL.Path),
+					"path", Clip(r.URL.Path),
 					"stack", string(debug.Stack()),
 				)
 				if rec.Started() {

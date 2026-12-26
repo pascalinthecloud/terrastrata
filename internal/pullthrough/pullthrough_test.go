@@ -321,3 +321,86 @@ func assertEmptyDir(t *testing.T, dir string) {
 		t.Errorf("%d staged files left behind", len(entries))
 	}
 }
+
+// Degraded describes a whole registry but may be the doing of one document in it.
+// The other indexes are served stale without a wait, and still refreshed.
+func TestRevalidateRefreshesBehindADegradedUpstream(t *testing.T) {
+	c := &memCache{}
+	s := newStore(t, c)
+	var clock atomic.Int64
+	clock.Store(time.Now().UnixNano())
+	s.now = func() time.Time { return time.Unix(0, clock.Load()) }
+	seedIndex(t, c, "k", `"old"`, time.Hour)
+
+	health := &fakeHealth{} // stays degraded: something else keeps failing
+	health.MarkDegraded()
+	fetched := make(chan struct{}, 10)
+	var working atomic.Bool
+	ix := Index{Key: "k", TTL: time.Minute, Health: health, Fetch: func(context.Context) ([]byte, error) {
+		defer func() { fetched <- struct{}{} }()
+		if !working.Load() {
+			return nil, errors.New("boom")
+		}
+		return []byte(`"new"`), nil
+	}}
+	expect := func(cache, body string) {
+		t.Helper()
+		res, err := s.Revalidate(context.Background(), ix)
+		if err != nil || res.Cache != cache || string(res.Body) != body {
+			t.Fatalf("Revalidate = %q %s, %v; want %s %s", res.Body, res.Cache, err, body, cache)
+		}
+	}
+	await := func() {
+		t.Helper()
+		select {
+		case <-fetched:
+		case <-time.After(2 * time.Second):
+			t.Fatal("no refresh in the background")
+		}
+	}
+
+	expect(CacheStale, `"old"`)
+	await()
+	// A registry that is really down is not asked again for every request.
+	for range 3 {
+		expect(CacheStale, `"old"`)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if n := len(fetched); n != 0 {
+		t.Errorf("%d more refreshes right after a failed one, want 0", n)
+	}
+
+	working.Store(true)
+	clock.Add(int64(refreshEvery))
+	expect(CacheStale, `"old"`)
+	await()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if res, _ := s.Revalidate(context.Background(), ix); res.Cache == CacheHit && string(res.Body) == `"new"` {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the refresh never reached the cache")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// Paths can be as long as the header limit allows, and errors about them quote them.
+func TestRejectedRequestsAreLoggedBounded(t *testing.T) {
+	long := strings.Repeat("a", 60<<10)
+	_, diskErr := os.Open("/nonexistent/" + long[:200])
+	for name, err := range map[string]error{
+		"rejected":     errors.New("invalid component " + long),
+		"local":        errors.Join(diskErr, errors.New(long)),
+		"unknown path": fetch.ErrNotFound,
+	} {
+		var out bytes.Buffer
+		s := newStore(t, &memCache{})
+		s.log = slog.New(slog.NewTextHandler(&out, nil))
+		s.Fail(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/"+long, nil), err)
+		if out.Len() == 0 || out.Len() > 2<<10 {
+			t.Errorf("%s: logged %d bytes, want a short line", name, out.Len())
+		}
+	}
+}
